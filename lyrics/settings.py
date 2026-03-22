@@ -66,7 +66,7 @@ MEDIA_ROOT = '/var/www/myproject/uploads/media/'
 AWS_DEFAULT_REGION ='eu-north-1'
 
 
-USER_CIP_KEY = os.getenv('USER_CIP_KEY')
+USER_CIP_KEY = '4f807c9b0c1ebcc29fa7e6d531233976'
 AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
 AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
 # AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME')
@@ -106,11 +106,13 @@ WSGI_APPLICATION = 'lyrics.wsgi.application'
 DATABASES = {
     'default': {
     'ENGINE': 'django.db.backends.mysql',
-    'HOST':"localhost",
-    'USER':"root",
-    'PASSWORD':"rocktheworld",
-    'NAME':'song_book',
-    'PORT':'3306'
+    'NAME': 'song_book',
+    'USER': 'yabez',
+    'PASSWORD': 'rocktheworld',
+    'HOST': 'localhost',
+    'OPTIONS': {
+            'unix_socket': '/var/run/mysqld/mysqld.sock',
+        }
     }
 }
 
@@ -157,3 +159,9 @@ STATIC_URL = 'static/'
 # https://docs.djangoproject.com/en/5.1/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+MEDIA_URL = '/media/'
+MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+
+STATIC_URL = '/static/'
+STATIC_ROOT = os.path.join(BASE_DIR, 'static')

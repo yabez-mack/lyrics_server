@@ -18,16 +18,8 @@ import os
 import base64
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-# import mysql.connector 
-# db = mysql.connector.connect(
-#     host="localhost",
-#     user="root",
-#     password="1234",
-#     database='schoolknot'
-# )
-from django.db import connection, router
-
+from django.db import connection, connections, router
+import secrets
 
 # def create_conn():
     # cursor = new_conn.cursor()
@@ -38,178 +30,243 @@ cursor = new_conn.cursor()
     
 def validate_user(request):
     try:
-        body=json.loads(request.body)
+        body = json.loads(request.body)
         user_name = body.get('user_name')
         password = body.get('password')
-        if(user_name and password):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            password=encrypt_aes(password)
-            cursor.execute(f"""SELECT user_id,username,full_name,user_type from song_book.user_details where username='{user_name}' and password='{password}' """)
-            
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if len(value)>0:
-                user_id=value[0]
-                token = ''.join([str(random.randint(0, 9)) for _ in range(20)])
-                cursor.execute(f'''INSERT INTO song_book.auth_tokens (token,user_id,created_at,expires_at)
-                                    VALUES ({token},'{user_id['user_id']}',NOW(), NOW()+ INTERVAL 24 HOUR)''')
-                return JsonResponse({"token":token,"user":user_id,"status":"success"})
-                
-            else:    
-                return JsonResponse({"message":"No Data Found","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+
+        # ✅ Input validation
+        if not user_name or not password:
+            return JsonResponse({
+                "message": "Username & Password required",
+                "status": "failed"
+            })
+
+        # ✅ Encrypt password
+        encrypted_password = encrypt_aes(password)
+
+        # ✅ Use Django default DB
+        cursor = connections['default'].cursor()
+
+        # ✅ Parameterized query (SAFE)
+        cursor.execute("""
+            SELECT user_id, username, full_name, user_type
+            FROM song_book.user_details
+            WHERE username = %s AND password = %s
+        """, [user_name, encrypted_password])
+
+        row = cursor.fetchone()
+
+        # ✅ Check user exists
+        if not row:
+            return JsonResponse({
+                "message": "Invalid credentials",
+                "status": "failed"
+            })
+
+        user = {
+            "user_id": row[0],
+            "username": row[1],
+            "full_name": row[2],
+            "user_type": row[3]
+        }
+
+        # 🔐 Secure token
+        token = secrets.token_hex(32)
+
+        # ✅ Insert token safely
+        cursor.execute("""
+            INSERT INTO song_book.auth_tokens 
+            (token, user_id, created_at, expires_at)
+            VALUES (%s, %s, NOW(), NOW() + INTERVAL 24 HOUR)
+        """, [token, user["user_id"]])
+
+        return JsonResponse({
+            "token": token,
+            "user": user,
+            "status": "success"
+        })
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({
+            "status": "failed",
+            "message": str(e)
+        })
             
 def validate_token(request):
     try:
-        body=json.loads(request.body)
+        body = json.loads(request.body)
         token = body.get('token')
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT 
-                                    b.username, 
-                                    b.full_name, 
-                                    a.*, 
-                                    GROUP_CONCAT(
-                                        CASE 
-                                            WHEN b.user_type = 2 THEN ma.module_id 
-                                            ELSE m.id 
-                                        END 
-                                        
-                                        ORDER BY ma.module_id
-                                        ) AS module_access
-                                FROM song_book.auth_tokens a
-                                JOIN song_book.user_details b 
-                                    ON a.user_id = b.user_id 
-                                    AND a.token = '{token}'
-                                LEFT JOIN song_book.module_access ma 
-                                    ON a.user_id = ma.user_id 
-                                    AND b.user_type = 2
-                                LEFT JOIN song_book.modules m 
-                                    ON b.user_type != 2
-                                
-                                
-                                GROUP BY b.username, b.full_name, a.user_id;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            
-            
-            if len(value)>0:
-                user=value[0]
-                return JsonResponse({"data":user,"status":"success"})
-            else:    
-                return JsonResponse({"message":"No Data Found","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+
+        if not token:
+            return JsonResponse({
+                "message": "Token required",
+                "status": "failed"
+            })
+
+        cursor = connections['default'].cursor()
+
+        # ✅ SAFE QUERY + expiry check
+        cursor.execute("""
+            SELECT 
+                b.username, 
+                b.full_name, 
+                a.user_id,
+                a.created_at,
+                a.expires_at,
+                GROUP_CONCAT(
+                    CASE 
+                        WHEN b.user_type = 2 THEN ma.module_id 
+                        ELSE m.id 
+                    END
+                    ORDER BY ma.module_id
+                ) AS module_access
+            FROM song_book.auth_tokens a
+            JOIN song_book.user_details b 
+                ON a.user_id = b.user_id
+            LEFT JOIN song_book.module_access ma 
+                ON a.user_id = ma.user_id 
+                AND b.user_type = 2
+            LEFT JOIN song_book.modules m 
+                ON b.user_type != 2
+            WHERE a.token = %s
+              AND a.expires_at > NOW()
+            GROUP BY b.username, b.full_name, a.user_id, a.created_at, a.expires_at
+        """, [token])
+
+        row = cursor.fetchone()
+
+        if not row:
+            return JsonResponse({
+                "message": "Invalid or expired token",
+                "status": "failed"
+            })
+
+        user = {
+            "username": row[0],
+            "full_name": row[1],
+            "user_id": row[2],
+            "created_at": str(row[3]),
+            "expires_at": str(row[4]),
+            "module_access": row[5],
+            "token":token
+        }
+
+        return JsonResponse({
+            "data": user,
+            "status": "success"
+        })
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
-            
+        return JsonResponse({
+            "status": "failed",
+            "message": str(e)
+        })
+   
 def set_image_casrol(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        title = body.get('title','')
-        image_url = body.get('image_url','')
-        status = body.get('status','')
-        detail = body.get('detail','')
-        file = body.get('file','')
-        file_name = body.get('file_name','')
-        type = body.get('type','')
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(title  and status and type):
-                    
-                    cursor.execute(f"""SELECT COUNT(*) AS count FROM `song_book`.`dashboard_casrol` WHERE title = '{title}' AND type={type};""")
-                    desc = cursor.description 
-                    value =  [dict(zip([col[0] for col in desc], row)) 
-                                for row in cursor.fetchall()]
-                    if value[0]['count']==0:
-                        image_url=upload_file(file,file_name,'dashboard/casrol')
-                        cursor.execute(f"""INSERT INTO `song_book`.`dashboard_casrol` (`title`, `image`, `status`, `detail`, `type`) 
-                                    VALUES ('{title}','{image_url}', {status}, '{detail}', {type});""")
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Title Already Exists","status":"failed"})
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        title = body.get('title', '')
+        image_file = body.get('file', '')
+        file_name = body.get('file_name', '')
+        status = body.get('status', '')
+        detail = body.get('detail', '')
+        type_ = body.get('type', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (title and status and type_):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Check if title already exists
+        cursor.execute(
+            "SELECT COUNT(*) AS count FROM song_book.dashboard_casrol WHERE title=%s AND type=%s;",
+            (title, type_)
+        )
+        count_value = cursor.fetchone()[0]
+        if count_value > 0:
+            return JsonResponse({"message": "Title Already Exists", "status": "failed"})
+
+        # Upload file and insert record
+        image_url = upload_file(image_file, file_name, 'dashboard/casrol')
+        cursor.execute(
+            "INSERT INTO song_book.dashboard_casrol (title, image, status, detail, type) VALUES (%s, %s, %s, %s, %s);",
+            (title, image_url, status, detail, type_)
+        )
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
             
 def set_events(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        title = body.get('title','')
-        image_url = body.get('image_url','')
-        status = body.get('status','')
-        detail = body.get('detail','')
-        file = body.get('file','')
-        event_start_date = body.get('event_start_date','')
-        event_end_date = body.get('event_end_date','')
-        file_name = body.get('file_name','')
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(title  and status and event_start_date and event_end_date):
-                    
-                    cursor.execute(f"""SELECT COUNT(*) AS count FROM `song_book`.`events` WHERE event_name = '{title}';""")
-                    desc = cursor.description 
-                    value =  [dict(zip([col[0] for col in desc], row)) 
-                                for row in cursor.fetchall()]
-                    if value[0]['count']==0:
-                        image_url=upload_file(file,file_name,'dashboard/events')
-                        
-                        cursor.execute(f"""INSERT INTO `song_book`.`events` (`event_name`, `image`, `status`, `detail`, `event_start_date`, `event_end_date`) 
-                                                                    VALUES ('{title}','{image_url}', {status}, '{detail}', '{event_start_date}', '{event_end_date}' );""")
-                        
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Title Already Exists","status":"failed"})
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        title = body.get('title', '')
+        image_file = body.get('file', '')
+        file_name = body.get('file_name', '')
+        status = body.get('status', '')
+        detail = body.get('detail', '')
+        event_start_date = body.get('event_start_date', '')
+        event_end_date = body.get('event_end_date', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (title and status and event_start_date and event_end_date):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Check if event title already exists
+        cursor.execute(
+            "SELECT COUNT(*) AS count FROM song_book.events WHERE event_name=%s;",
+            (title,)
+        )
+        count_value = cursor.fetchone()[0]
+        if count_value > 0:
+            return JsonResponse({"message": "Title Already Exists", "status": "failed"})
+
+        # Upload file and insert record
+        image_url = upload_file(image_file, file_name, 'dashboard/events')
+        cursor.execute(
+            "INSERT INTO song_book.events (event_name, image, status, detail, event_start_date, event_end_date) "
+            "VALUES (%s, %s, %s, %s, %s, %s);",
+            (title, image_url, status, detail, event_start_date, event_end_date)
+        )
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
-            
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+    
+
 def get_events(request):
    
             private_connections = ConnectionHandler(settings.DATABASES)
@@ -306,756 +363,784 @@ def create_user(request):
             
 def add_employee(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        reg_id = body.get('reg_id','')
-        name = body.get('name','')
-        adhar = body.get('adhar','')
-        designation = body.get('designation','')
-        email = body.get('email','')
-        education_qualification = body.get('education_qualification','')
-        field_name = body.get('field_name','')
-        date_of_birth = body.get('date_of_birth','')
-        address = body.get('address','')
-        people_group = body.get('people_group','')
-        date_of_joining = body.get('date_of_joining','')
-        contact_no = body.get('contact_no','')
-        martial_status = body.get('martial_status','')
-        spouse_name = body.get('spouse_name','')
-        date_of_marriage = body.get('date_of_marriage','')
-        spouse_occupation = body.get('spouse_occupation','')
-        father_name = body.get('father_name','')
-        mother_name = body.get('mother_name','')       
-        spouse_image = body.get('spouse_image','')
-        spouse_image_name = body.get('spouse_image_name','')
-        signature = body.get('signature','')
-        signature_name = body.get('signature_name','')
-        image = body.get('image','')
-        image_name = body.get('image_name','')
-        family_image = body.get('family_image','')
-        family_image_name = body.get('family_image_name','')
-        comment = body.get('comment','')
-        branch = body.get('branch','')
-        gender = body.get('gender','')
-        status = body.get('status',0)
-        image_url=''
-        spouse_image_url=''
-        signature_url=''
-        family_image_url=''
-        language_speak = body.get('language_speak', '')
-        language_write = body.get('language_write', '')
-        spouse_adhar = body.get('spouse_adhar', '')
-        mut_member = body.get('mut_member', 0)  
-        mut_id = body.get('mut_id', '')
-        bank_name = body.get('bank_name', '')
-        account_name = body.get('account_name', '')
-        account_number = body.get('account_number', '')
-        ifsc = body.get('ifsc', '')
-        micr = body.get('micr', '')
-        blood_group = body.get('blood_group', '')
+        body = json.loads(request.body)
+
+        token = body.get('token', '')
+        reg_id = body.get('reg_id', '')
+        name = body.get('name', '')
+        designation = body.get('designation', '')
+        status = body.get('status', 0)
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        if not cursor.fetchall():
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (reg_id and name and designation):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ File uploads
+        def upload_if_exists(file, file_name):
+            return upload_file(file, file_name, 'staff/employee') if file else ''
+
+        image_url = upload_if_exists(body.get('image'), body.get('image_name'))
+        spouse_image_url = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'))
+        signature_url = upload_if_exists(body.get('signature'), body.get('signature_name'))
+        family_image_url = upload_if_exists(body.get('family_image'), body.get('family_image_name'))
+
+        # ✅ Insert employee
+        insert_query = """
+        INSERT INTO song_book.employee (
+            reg_id, name, adhar, designation, email, education_qualification,
+            field_name, date_of_birth, address, people_group, language_speak,
+            language_write, date_of_joining, contact_no, martial_status, spouse_name,
+            date_of_marriage, spouse_occupation, father_name, mother_name,
+            spouse_adhar, mut_member, mut_id, bank_name, account_name,
+            account_number, ifsc, micr, spouse_image, signature, image,
+            status, family_image, comment, branch, gender, blood_group
+        ) VALUES (
+            %s, %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s,
+            %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s, %s,
+            %s, %s, %s, %s, %s, %s
+        );
+        """
+
+        cursor.execute(insert_query, (
+            reg_id,
+            name,
+            body.get('adhar'),
+            designation,
+            body.get('email'),
+            body.get('education_qualification'),
+            body.get('field_name'),
+            body.get('date_of_birth'),
+            body.get('address'),
+            body.get('people_group'),
+            body.get('language_speak'),
+            body.get('language_write'),
+            body.get('date_of_joining'),
+            body.get('contact_no'),
+            body.get('martial_status'),
+            body.get('spouse_name'),
+            body.get('date_of_marriage'),
+            body.get('spouse_occupation'),
+            body.get('father_name'),
+            body.get('mother_name'),
+            body.get('spouse_adhar'),
+            body.get('mut_member', 0),
+            body.get('mut_id'),
+            body.get('bank_name'),
+            body.get('account_name'),
+            body.get('account_number'),
+            body.get('ifsc'),
+            body.get('micr'),
+            spouse_image_url,
+            signature_url,
+            image_url,
+            status,
+            family_image_url,
+            body.get('comment'),
+            body.get('branch'),
+            body.get('gender'),
+            body.get('blood_group')
+        ))
+
+        # ✅ Get inserted ID
+        cursor.execute("SELECT LAST_INSERT_ID();")
+        emp_id = cursor.fetchone()[0]
+
+        # ✅ Handle children
         children = body.get('children', [])
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(reg_id and  name  and designation):                  
-                    
-                    if image:
-                        image_url=upload_file(image,image_name,'staff/employee')
-                    
-                    if spouse_image:
-                        spouse_image_url=upload_file(spouse_image,spouse_image_name,'staff/employee')
-                    
-                    if signature:
-                        signature_url=upload_file(signature,signature_name,'staff/employee')
-                    
-                    if family_image:
-                        family_image_url=upload_file(family_image,family_image_name,'staff/employee')
-                    
-                    
-                    cursor.execute(f"""INSERT INTO `song_book`.`employee` 
-(
-    `reg_id`, `name`, `adhar`, `designation`, `email`, `education_qualification`, 
-    `field_name`, `date_of_birth`, `address`, `people_group`, `language_speak`, 
-    `language_write`, `date_of_joining`, `contact_no`, `martial_status`, `spouse_name`, 
-    `date_of_marriage`, `spouse_occupation`, `father_name`, `mother_name`, 
-    `spouse_adhar`, `mut_member`, `mut_id`, `bank_name`, `account_name`, 
-    `account_number`, `ifsc`, `micr`, `spouse_image`, `signature`, `image`, `status`, 
-    `family_image`, `comment`, `branch`, `gender`,`blood_group`
-) 
-VALUES 
-(
-    '{reg_id}', '{name}', '{adhar}', '{designation}', '{email}', '{education_qualification}', 
-    '{field_name}', '{date_of_birth}', '{address}', '{people_group}', '{language_speak}', 
-    '{language_write}', '{date_of_joining}', '{contact_no}', '{martial_status}', '{spouse_name}', 
-    '{date_of_marriage}', '{spouse_occupation}', '{father_name}', '{mother_name}', 
-    '{spouse_adhar}', {mut_member}, '{mut_id}', '{bank_name}', '{account_name}', 
-    '{account_number}', '{ifsc}', '{micr}', '{spouse_image_url}', '{signature_url}', '{image_url}', 
-    {status}, '{family_image_url}', '{comment}', '{branch}', '{gender}','{blood_group}'
-);""")
-                    cursor.execute("SELECT LAST_INSERT_ID();")
-                    id = cursor.fetchone()[0]
-                    cursor.execute(f"""DELETE FROM `song_book`.`employee_children` WHERE emp_id='{id}'""")
-                    if len(children)>0:
+        cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
 
-                        for child in children:
-                            child_name = child['child_name']
-                            dob = None if not child['dob'] else child['dob']  # If empty, set as None
-                            gender = None if not child['gender'] else child['gender']  # If empty, set as None
-                            education = None if not child['education'] else child['education']  # If empty, set as None
-                            marital_status = None if not child['marital_status'] else child['marital_status']  # If empty, set as None
+        for child in children:
+            cursor.execute("""
+                INSERT INTO song_book.employee_children
+                (child_name, dob, gender, education, marital_status, emp_id, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (
+                child.get('child_name'),
+                child.get('dob') or None,
+                child.get('gender') or None,
+                child.get('education') or None,
+                child.get('marital_status') or None,
+                emp_id,
+                status
+            ))
 
-                            query = """INSERT INTO `employee_children` 
-                                        (child_name, dob, gender, education, marital_status, emp_id, status)
-                                        VALUES (%s, %s, %s, %s, %s, %s, %s)"""
-                
-                            cursor.execute(query, (
-                                child_name, 
-                                dob, 
-                                gender, 
-                                education, 
-                                marital_status, 
-                                id, 
-                                status
-                            ))
-                    return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
             
 def update_employee(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        id = body.get('id','')
-        reg_id = body.get('reg_id','')
-        name = body.get('name','')
-        adhar = body.get('adhar','')
-        designation = body.get('designation','')
-        email = body.get('email','')
-        education_qualification = body.get('education_qualification','')
-        field_name = body.get('field_name','')
-        date_of_birth = body.get('date_of_birth','')
-        address = body.get('address','')
-        people_group = body.get('people_group','')
-        date_of_joining = body.get('date_of_joining','')
-        contact_no = body.get('contact_no','')
-        martial_status = body.get('martial_status','')
-        spouse_name = body.get('spouse_name','')
-        date_of_marriage = body.get('date_of_marriage','')
-        spouse_occupation = body.get('spouse_occupation','')
-        father_name = body.get('father_name','')
-        mother_name = body.get('mother_name','')
-        spouse_image = body.get('spouse_image','')
-        spouse_image_name = body.get('spouse_image_name','')
-        signature = body.get('signature','')
-        signature_name = body.get('signature_name','')
-        image = body.get('image','')
-        image_name = body.get('image_name','')
-        family_image = body.get('family_image','')
-        family_image_name = body.get('family_image_name','')
-        comment = body.get('comment','')
-        branch = body.get('branch','')
-        gender = body.get('gender','')
-        status = body.get('status',0)
-        language_speak = body.get('language_speak', '')
-        language_write = body.get('language_write', '')
-        spouse_adhar = body.get('spouse_adhar', '')
-        mut_member = body.get('mut_member', 0)  
-        mut_id = body.get('mut_id', '')
-        bank_name = body.get('bank_name', '')
-        account_name = body.get('account_name', '')
-        account_number = body.get('account_number', '')
-        ifsc = body.get('ifsc', '')
-        micr = body.get('micr', '')
-        blood_group = body.get('blood_group', '')
+        body = json.loads(request.body)
+
+        token = body.get('token', '')
+        emp_id = body.get('id', '')
+        reg_id = body.get('reg_id', '')
+        name = body.get('name', '')
+        designation = body.get('designation', '')
+        status = body.get('status', 0)
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        if not cursor.fetchall():
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (emp_id and reg_id and name and designation):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ Upload only if new file provided
+        def upload_if_exists(file, file_name, existing):
+            return upload_file(file, file_name, 'staff/employee') if file_name else existing
+
+        image = upload_if_exists(body.get('image'), body.get('image_name'), body.get('image'))
+        spouse_image = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'), body.get('spouse_image'))
+        signature = upload_if_exists(body.get('signature'), body.get('signature_name'), body.get('signature'))
+        family_image = upload_if_exists(body.get('family_image'), body.get('family_image_name'), body.get('family_image'))
+
+        # ✅ Update employee
+        update_query = """
+        UPDATE song_book.employee SET
+            name=%s, adhar=%s, designation=%s, email=%s,
+            education_qualification=%s, field_name=%s, date_of_birth=%s,
+            address=%s, people_group=%s, language_speak=%s, language_write=%s,
+            date_of_joining=%s, contact_no=%s, martial_status=%s,
+            spouse_name=%s, date_of_marriage=%s, spouse_occupation=%s,
+            father_name=%s, mother_name=%s, spouse_adhar=%s,
+            mut_member=%s, mut_id=%s, bank_name=%s, account_name=%s,
+            account_number=%s, ifsc=%s, micr=%s,
+            spouse_image=%s, signature=%s, image=%s,
+            status=%s, family_image=%s, comment=%s,
+            branch=%s, gender=%s, reg_id=%s, blood_group=%s
+        WHERE id=%s;
+        """
+
+        cursor.execute(update_query, (
+            name,
+            body.get('adhar'),
+            designation,
+            body.get('email'),
+            body.get('education_qualification'),
+            body.get('field_name'),
+            body.get('date_of_birth'),
+            body.get('address'),
+            body.get('people_group'),
+            body.get('language_speak'),
+            body.get('language_write'),
+            body.get('date_of_joining'),
+            body.get('contact_no'),
+            body.get('martial_status'),
+            body.get('spouse_name'),
+            body.get('date_of_marriage'),
+            body.get('spouse_occupation'),
+            body.get('father_name'),
+            body.get('mother_name'),
+            body.get('spouse_adhar'),
+            body.get('mut_member', 0),
+            body.get('mut_id'),
+            body.get('bank_name'),
+            body.get('account_name'),
+            body.get('account_number'),
+            body.get('ifsc'),
+            body.get('micr'),
+            spouse_image,
+            signature,
+            image,
+            status,
+            family_image,
+            body.get('comment'),
+            body.get('branch'),
+            body.get('gender'),
+            reg_id,
+            body.get('blood_group'),
+            emp_id
+        ))
+
+        # ✅ Update children
+        cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
         children = body.get('children', [])
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(reg_id and id and  name  and designation):                  
-                    if image_name:
-                        image=upload_file(image,image_name,'staff/employee')
-                    
-                    if spouse_image_name:
-                        spouse_image=upload_file(spouse_image,spouse_image_name,'staff/employee')
-                    
-                    if signature_name:
-                        signature=upload_file(signature,signature_name,'staff/employee')
-                    
-                    if family_image_name:
-                        family_image=upload_file(family_image,family_image_name,'staff/employee')
-                    
-                    cursor.execute(f"""UPDATE `song_book`.`employee`
-                                    SET 
-                                        `name` = '{name}',
-                                        `adhar` = '{adhar}',
-                                        `designation` = '{designation}',
-                                        `email` = '{email}',
-                                        `education_qualification` = '{education_qualification}',
-                                        `field_name` = '{field_name}',
-                                        `date_of_birth` = '{date_of_birth}',
-                                        `address` = '{address}',
-                                        `people_group` = '{people_group}',
-                                        `language_speak` = '{language_speak}',
-                                        `language_write` = '{language_write}',
-                                        `date_of_joining` = '{date_of_joining}',
-                                        `contact_no` = '{contact_no}',
-                                        `martial_status` = '{martial_status}',
-                                        `spouse_name` = '{spouse_name}',
-                                        `date_of_marriage` = '{date_of_marriage}',
-                                        `spouse_occupation` = '{spouse_occupation}',
-                                        `father_name` = '{father_name}',
-                                        `mother_name` = '{mother_name}',
-                                        `spouse_adhar` = '{spouse_adhar}',
-                                        `mut_member` = {mut_member},
-                                        `mut_id` = '{mut_id}',
-                                        `bank_name` = '{bank_name}',
-                                        `account_name` = '{account_name}',
-                                        `account_number` = '{account_number}',
-                                        `ifsc` = '{ifsc}',
-                                        `micr` = '{micr}',
-                                        `spouse_image` = '{spouse_image}',
-                                        `signature` = '{signature}',
-                                        `image` = '{image}',
-                                        `status` = {status},
-                                        `family_image` = '{family_image}',
-                                        `comment` = '{comment}',
-                                        `branch` = '{branch}',
-                                        `gender` = '{gender}',
-                                        `reg_id` = '{reg_id}',
-                                        `blood_group` = '{blood_group}'
-                                    WHERE 
-                                        `id` = {id};
-                                    """)
-                    cursor.execute(f"""DELETE FROM `song_book`.`employee_children` WHERE emp_id='{id}'""")
-                    if len(children)>0:
 
-                        for child in children:
-                            child_name = child['child_name']
-                            dob = None if not child['dob'] else child['dob']  # If empty, set as None
-                            gender = None if not child['gender'] else child['gender']  # If empty, set as None
-                            education = None if not child['education'] else child['education']  # If empty, set as None
-                            marital_status = None if not child['marital_status'] else child['marital_status']  # If empty, set as None
+        for child in children:
+            cursor.execute("""
+                INSERT INTO song_book.employee_children
+                (child_name, dob, gender, education, marital_status, emp_id, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (
+                child.get('child_name'),
+                child.get('dob') or None,
+                child.get('gender') or None,
+                child.get('education') or None,
+                child.get('marital_status') or None,
+                emp_id,
+                status
+            ))
 
-                            query = """INSERT INTO `employee_children` 
-                                        (child_name, dob, gender, education, marital_status, emp_id, status)
-                                        VALUES (%s, %s, %s, %s, %s, %s, %s)"""
-                
-                            cursor.execute(query, (
-                                child_name, 
-                                dob, 
-                                gender, 
-                                education, 
-                                marital_status, 
-                                id, 
-                                status
-                            ))
-                    return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        conn.commit()
+
+        return JsonResponse({"message": "Updated Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
             
 def add_branch(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')        
-        branch_name = body.get('branch_name','')
-        status = body.get('status',0)
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        branch_name = body.get('branch_name', '')
+        status = body.get('status', 0)
 
-            if(len(value)>0):
-                if(branch_name and  status ):                  
-                    cursor.execute(f"""SELECT * FROM song_book.branch where branch_name='{branch_name}' ;""")
-                    desc = cursor.description 
-                    values =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                    if(len(values)==0):
-                        
-                        cursor.execute(f"""INSERT INTO `song_book`.`branch` (`branch_name`,`status`) 
-                                        VALUES ('{branch_name}',{status});""")
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Branch Name Already Exists","status":"failed"})
-                        
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = cursor.fetchall()
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (branch_name and status is not None):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ Check if branch already exists
+        cursor.execute(
+            "SELECT COUNT(*) FROM song_book.branch WHERE branch_name=%s;",
+            (branch_name,)
+        )
+        if cursor.fetchone()[0] > 0:
+            return JsonResponse({"message": "Branch Name Already Exists", "status": "failed"})
+
+        # ✅ Insert branch
+        cursor.execute(
+            "INSERT INTO song_book.branch (branch_name, status) VALUES (%s, %s);",
+            (branch_name, status)
+        )
+
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
     
 def add_mission_field(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')        
-        field_name = body.get('field_name','')
-        branch_id = body.get('branch_id','')
-        status = body.get('status',0)
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        field_name = body.get('field_name', '')
+        branch_id = body.get('branch_id', '')
+        status = body.get('status', 0)
 
-            if(len(value)>0):
-                if(branch_id and  status and field_name ):                  
-                    cursor.execute(f"""SELECT * FROM song_book.mission_field where field_name='{field_name}' AND branch_id='{branch_id}' ;""")
-                    desc = cursor.description 
-                    values =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                    if(len(values)==0):
-                        
-                        cursor.execute(f"""INSERT INTO `song_book`.`mission_field` (`field_name`,`status`,`branch_id`) 
-                                    VALUES ('{field_name}',{status},'{branch_id}');""")
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Field Already Exists","status":"failed"})                    
-                    
-                    
-                   
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        if not token:
+            return JsonResponse({"message": "Login required", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        if not cursor.fetchall():
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (field_name and branch_id and status is not None):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ Check duplicate
+        cursor.execute(
+            "SELECT COUNT(*) FROM song_book.mission_field WHERE field_name=%s AND branch_id=%s;",
+            (field_name, branch_id)
+        )
+        if cursor.fetchone()[0] > 0:
+            return JsonResponse({"message": "Field Already Exists", "status": "failed"})
+
+        # ✅ Insert data
+        cursor.execute(
+            "INSERT INTO song_book.mission_field (field_name, status, branch_id) VALUES (%s, %s, %s);",
+            (field_name, status, branch_id)
+        )
+
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
         return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
     
 def add_field_report(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')        
-        testimony = body.get('testimony','')
-        employee_id = body.get('employee_id','')
-        prayer_request = body.get('prayer_request','')
-        year = body.get('year','')
-        month = body.get('month','')
-        obstacles = body.get('obstacles','')
-        new_followers = body.get('new_followers','')
-        testimony_font = body.get('testimony_font','')
-        prayer_request_font = body.get('prayer_request_font','')
-        obstacle_font = body.get('obstacle_font','')
-        status = body.get('status',0)
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
 
-            if(len(value)>0):
-                if(month and  status and year ):                  
-                    cursor.execute(f"""SELECT * FROM song_book.field_report where employee_id='{employee_id}' AND year='{year}'  AND month='{month}' ;""")
-                    desc = cursor.description 
-                    values =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                    if(len(values)==0):
-                        
-                        cursor.execute(f"""
-                        INSERT INTO `song_book`.`field_report` 
-                        (`employee_id`, `status`, `year`, `month`, `testimony`, `prayer_request`, `obstacles`, `new_followers`, 
-                        `testimony_font`, `prayer_request_font`, `obstacle_font`)
-                        VALUES 
-                        ('{employee_id}', {status}, '{year}', '{month}', '{testimony}', '{prayer_request}', '{obstacles}', '{new_followers}',
-                        '{testimony_font}', '{prayer_request_font}', '{obstacle_font}');
-                            """)
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Field Report Already Exists","status":"failed"})                
-                    
-                    
-                   
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        token = body.get('token', '')
+        employee_id = body.get('employee_id', '')
+        year = body.get('year', '')
+        month = body.get('month', '')
+        status = body.get('status', 0)
+
+        testimony = body.get('testimony', '')
+        prayer_request = body.get('prayer_request', '')
+        obstacles = body.get('obstacles', '')
+        new_followers = body.get('new_followers', '')
+        testimony_font = body.get('testimony_font', '')
+        prayer_request_font = body.get('prayer_request_font', '')
+        obstacle_font = body.get('obstacle_font', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        if not cursor.fetchall():
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (employee_id and year and month and status is not None):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ Check duplicate report
+        cursor.execute(
+            "SELECT COUNT(*) FROM song_book.field_report WHERE employee_id=%s AND year=%s AND month=%s;",
+            (employee_id, year, month)
+        )
+        if cursor.fetchone()[0] > 0:
+            return JsonResponse({"message": "Field Report Already Exists", "status": "failed"})
+
+        # ✅ Insert report
+        cursor.execute("""
+            INSERT INTO song_book.field_report
+            (employee_id, status, year, month, testimony, prayer_request, obstacles, new_followers,
+             testimony_font, prayer_request_font, obstacle_font)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """, (
+            employee_id,
+            status,
+            year,
+            month,
+            testimony,
+            prayer_request,
+            obstacles,
+            new_followers,
+            testimony_font,
+            prayer_request_font,
+            obstacle_font
+        ))
+
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
     
 def add_designation(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')        
-        designation = body.get('designation','')
-        status = body.get('status',0)
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            valuee =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        designation = body.get('designation', '')
+        status = body.get('status', 0)
 
-            if(len(valuee)>0):
-                if(designation and  status ):   
-                    cursor.execute(f"""SELECT * FROM song_book.designation where designation_name='{designation}' ;""")
-                    desc = cursor.description 
-                    values =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                    if(len(values)==0):
-                        
-                        cursor.execute(f"""INSERT INTO `song_book`.`designation` (`designation_name`,`status`) 
-                                    VALUES ('{designation}',{status});""")
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Field Already Exists","status":"failed"})
-                        
-                        
-                   
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # ✅ Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        if not cursor.fetchall():
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # ✅ Mandatory fields
+        if not (designation and status is not None):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # ✅ Check duplicate
+        cursor.execute(
+            "SELECT COUNT(*) FROM song_book.designation WHERE designation_name=%s;",
+            (designation,)
+        )
+        if cursor.fetchone()[0] > 0:
+            return JsonResponse({"message": "Field Already Exists", "status": "failed"})
+
+        # ✅ Insert designation
+        cursor.execute(
+            "INSERT INTO song_book.designation (designation_name, status) VALUES (%s, %s);",
+            (designation, status)
+        )
+
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
 
 def get_latest_employee_id(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
 
-            if(len(value)>0):
-                cursor.execute(f"SELECT MAX(reg_id) as reg_id  FROM song_book.employee ")
-                desc = cursor.description 
-                values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]    
-                         
-                if(values[0]['reg_id']!=None):
-                    s=values[0]['reg_id']
-                    match = re.search(r'(\d+)$', s)
-                    if match:
-                        numeric_part = match.group(1)
-                        prefix = s[:-len(numeric_part)] 
-                        new_numeric_part = int(numeric_part) + 1
-                        new_s = prefix + str(new_numeric_part).zfill(len(numeric_part))
-                        return JsonResponse({"data":new_s,"status":"success"})
-                    else:
-                        return JsonResponse({"data":'001',"status":"success"})
-                else:
-                    return JsonResponse({"data":'001',"status":"success"})
-            else:    
-                return JsonResponse({"message":"Invalid User","status":"failed"})
+        if not token:
+            return JsonResponse({"status": "failed", "message": "Please Login"})
+
+        cursor = connection.cursor()
+
+        # ✅ Validate token (SAFE)
+        cursor.execute(
+            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s;",
+            (token,)
+        )
+        if not cursor.fetchone():
+            return JsonResponse({"message": "Invalid User", "status": "failed"})
+
+        # ✅ Get latest reg_id
+        cursor.execute("SELECT MAX(reg_id) FROM song_book.employee;")
+        result = cursor.fetchone()[0]
+
+        if result:
+            match = re.search(r'(\d+)$', result)
+            if match:
+                numeric_part = match.group(1)
+                prefix = result[:-len(numeric_part)]
+
+                new_numeric_part = int(numeric_part) + 1
+                new_id = prefix + str(new_numeric_part).zfill(len(numeric_part))
+
+                return JsonResponse({"data": new_id, "status": "success"})
+            else:
+                return JsonResponse({"data": "001", "status": "success"})
         else:
-            return JsonResponse({"status":"failed","message":"Please Login"})
+            return JsonResponse({"data": "001", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
     
 def get_latest_song_no(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
 
-            if(len(value)>0):
-                cursor.execute(f"SELECT MAX(serial_no) as serial_no  FROM song_book.song ")
-                desc = cursor.description 
-                values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]    
-                # print(values)
-                if(values[0]['serial_no']!=None):
-                    s=values[0]['serial_no']
-                    s=int(s)+1                    
-                    return JsonResponse({"data":s,"status":"success"})
-                else:
-                    return JsonResponse({"data":'001',"status":"success"})
-            else:    
-                return JsonResponse({"message":"Invalid User","status":"failed"})
+        if not token:
+            return JsonResponse({"status": "failed", "message": "Please Login"})
+
+        cursor = connection.cursor()
+
+        # ✅ Validate token (SAFE)
+        cursor.execute(
+            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s;",
+            (token,)
+        )
+        if not cursor.fetchone():
+            return JsonResponse({"message": "Invalid User", "status": "failed"})
+
+        # ✅ Get latest serial number
+        cursor.execute("SELECT MAX(serial_no) FROM song_book.song;")
+        result = cursor.fetchone()[0]
+
+        if result is not None:
+            new_serial = int(result) + 1
+            return JsonResponse({"data": new_serial, "status": "success"})
         else:
-            return JsonResponse({"status":"failed","message":"Please Login"})
+            return JsonResponse({"data": 1, "status": "success"})  # start from 1
+
     except Exception as e:
         return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
     
 def get_field_report(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        employee_id = body.get('employee_id','')
-        year = body.get('year','')
-        month = body.get('month','')
-        condition=''
-        if(employee_id):
-            condition+=f"AND fr.employee_id='{employee_id}'"
-        if(month):
-            condition+=f"AND fr.month='{month}'"
-        if(year):
-            condition+=f"AND fr.year='{year}'"
-        
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
 
-            if(len(value)>0):
-                cursor.execute(f"""SELECT fr.*,des.designation_name,br.branch_name,mis.field_name,emp.name,emp.gender,emp.email,emp.date_of_birth,emp.address,emp.contact_no,emp.date_of_joining,emp.martial_status,emp.spouse_name,emp.father_name,emp.reg_id,yr.year as year_name FROM song_book.field_report fr 
-                                    join song_book.employee emp on emp.id=fr.employee_id 
-                                    join designation des on emp.designation=des.id
-                                    join year yr on fr.year=yr.id
-                                    left join branch br on emp.branch=br.branch_name
-                                    left join mission_field mis on emp.field_name=mis.id
-                                    where fr.status=1 {condition} """)
-                desc = cursor.description 
-                value =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                return JsonResponse({"data":value,"status":"success"})
-            else:    
-                return JsonResponse({"message":"Invalid User","status":"failed"})
-        else:
-            return JsonResponse({"status":"failed","message":"Please Login"})
+        token = body.get('token', '')
+        employee_id = body.get('employee_id', '')
+        year = body.get('year', '')
+        month = body.get('month', '')
+
+        if not token:
+            return JsonResponse({"status": "failed", "message": "Please Login"})
+
+        cursor = connection.cursor()
+
+        # ✅ Validate token
+        cursor.execute(
+            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s;",
+            (token,)
+        )
+        if not cursor.fetchone():
+            return JsonResponse({"message": "Invalid User", "status": "failed"})
+
+        # ✅ Build dynamic conditions safely
+        conditions = ["fr.status = 1"]
+        params = []
+
+        if employee_id:
+            conditions.append("fr.employee_id = %s")
+            params.append(employee_id)
+
+        if month:
+            conditions.append("fr.month = %s")
+            params.append(month)
+
+        if year:
+            conditions.append("fr.year = %s")
+            params.append(year)
+
+        where_clause = " AND ".join(conditions)
+
+        # ✅ Final query
+        query = f"""
+            SELECT 
+                fr.*,
+                des.designation_name,
+                br.branch_name,
+                mis.field_name,
+                emp.name,
+                emp.gender,
+                emp.email,
+                emp.date_of_birth,
+                emp.address,
+                emp.contact_no,
+                emp.date_of_joining,
+                emp.martial_status,
+                emp.spouse_name,
+                emp.father_name,
+                emp.reg_id,
+                yr.year AS year_name
+            FROM song_book.field_report fr
+            JOIN song_book.employee emp ON emp.id = fr.employee_id
+            JOIN song_book.designation des ON emp.designation = des.id
+            JOIN song_book.year yr ON fr.year = yr.id
+            LEFT JOIN song_book.branch br ON emp.branch = br.branch_name
+            LEFT JOIN song_book.mission_field mis ON emp.field_name = mis.id
+            WHERE {where_clause}
+        """
+
+        cursor.execute(query, params)
+
+        columns = [col[0] for col in cursor.description]
+        data = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+        return JsonResponse({"data": data, "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
     
 def save_module_access(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        user_id = body.get('user_id','')
-        module_id = body.get('module_id',[])
-        status = body.get('status',1)
-        
-        if(token and user_id):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
 
-            if(len(value)>0 ) :
-                cursor.execute(f"""DELETE FROM module_access
-                                    WHERE user_id = '{user_id}';""")
-                for item in module_id:
-                    cursor.execute(f"""INSERT INTO module_access (user_id, module_id, status)
-                                        VALUES ('{user_id}', '{item}', {status});""")
-                
-                return JsonResponse({"data":value,"status":"success"})
-            else:    
-                return JsonResponse({"message":"Invalid User","status":"failed"})
-        else:
-            return JsonResponse({"status":"failed","message":"Mandatory Fields Required"})
+        token = body.get('token', '')
+        user_id = body.get('user_id', '')
+        module_ids = body.get('module_id', [])
+        status = body.get('status', 1)
+
+        # ✅ Validate input
+        if not (token and user_id):
+            return JsonResponse({"status": "failed", "message": "Mandatory Fields Required"})
+
+        cursor = connection.cursor()
+
+        # ✅ Validate token (SAFE)
+        cursor.execute(
+            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s;",
+            (token,)
+        )
+        if not cursor.fetchone():
+            return JsonResponse({"message": "Invalid User", "status": "failed"})
+
+        # ✅ Start transaction (important)
+        # Delete existing access
+        cursor.execute(
+            "DELETE FROM song_book.module_access WHERE user_id=%s;",
+            (user_id,)
+        )
+
+        # ✅ Insert new module access
+        if module_ids and isinstance(module_ids, list):
+            insert_query = """
+                INSERT INTO song_book.module_access (user_id, module_id, status)
+                VALUES (%s, %s, %s);
+            """
+
+            data_to_insert = [
+                (user_id, module_id, status)
+                for module_id in module_ids
+            ]
+
+            cursor.executemany(insert_query, data_to_insert)
+
+        connection.commit()
+
+        return JsonResponse({"message": "Module Access Saved", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
     
 def get_users(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        
-        if(token ):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
 
-            if(len(value)>0 ) :
-                cursor.execute(f"""SELECT user_id,username,full_name,user_type from song_book.user_details where id!=1""")
-                
-                desc = cursor.description 
-                value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-                return JsonResponse({"data":value,"status":"success"})
-            else:    
-                return JsonResponse({"message":"Invalid User","status":"failed"})
-        else:
-            return JsonResponse({"status":"failed","message":"Mandatory Fields Required"})
+        if not token:
+            return JsonResponse({"status": "failed", "message": "Mandatory Fields Required"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Validate token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+
+        if not auth_values:
+            return JsonResponse({"message": "Invalid User", "status": "failed"})
+
+        # Fetch users (excluding admin id=1)
+        cursor.execute(
+            "SELECT user_id, username, full_name, user_type FROM song_book.user_details WHERE id != %s;",
+            (1,)
+        )
+        users = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+
+        return JsonResponse({"data": users, "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
     
 def get_module_access(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
+        body = json.loads(request.body)
+        token = body.get('token', '')
+
+        if not token:
+            return JsonResponse({"status": "failed", "message": "Please Login"})
+
+        cursor = connection.cursor()
+
+        # ✅ Validate token + get user_id & user_type
+        cursor.execute("""
+            SELECT ud.user_id, ud.user_type
+            FROM song_book.auth_tokens atk
+            JOIN song_book.user_details ud ON ud.user_id = atk.user_id
+            WHERE atk.token = %s;
+        """, (token,))
         
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT 
-                                m.id, 
-                                m.module_name,
-                                m.path
-                            FROM 
-                                modules m
-                            JOIN 
-                                auth_tokens atk ON atk.token = '{token}'
-                            JOIN 
-                                user_details ud ON ud.user_id = atk.user_id
-                            WHERE 
-                                (ud.user_type = 1) 
-                                OR (ud.user_type = 2 AND EXISTS (
-                                    SELECT 1 
-                                    FROM module_access ma 
-                                    WHERE ma.user_id = ud.user_id AND ma.module_id = m.id
-                                ));
-                            ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            
-            return JsonResponse({"data":value,"status":"success"})
-            
+        user = cursor.fetchone()
+
+        if not user:
+            return JsonResponse({"status": "failed", "message": "Invalid User"})
+
+        user_id, user_type = user
+
+        # ✅ If admin (user_type = 1) → get all modules
+        if user_type == 1:
+            cursor.execute("""
+                SELECT id, module_name, path
+                FROM song_book.modules;
+            """)
         else:
-            return JsonResponse({"status":"failed","message":"Please Login"})
+            # ✅ Normal user → only assigned modules
+            cursor.execute("""
+                SELECT m.id, m.module_name, m.path
+                FROM song_book.modules m
+                JOIN song_book.module_access ma ON ma.module_id = m.id
+                WHERE ma.user_id = %s;
+            """, (user_id,))
+
+        # ✅ Format result
+        columns = [col[0] for col in cursor.description]
+        data = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+        return JsonResponse({"data": data, "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
     
 def get_all_module_access(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        user_id = body.get('user_id','')
-        
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            value =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        user_id = body.get('user_id', '')
 
-            if(len(value)>0 ) :    
-                cursor.execute(f"""SELECT 
-                        m.id, 
-                        m.module_name,
-                        m.path,
-                        CASE 
-                            WHEN ud.user_type = 1 THEN 'Selected'  -- All modules are selected for user_type 1
-                            WHEN ud.user_type = 2 AND EXISTS (
-                                SELECT 1 
-                                FROM module_access ma 
-                                WHERE ma.user_id = ud.user_id 
-                                AND ma.module_id = m.id
-                            ) THEN true  -- Module is selected for user_type 2
-                            ELSE false  -- Module is not selected for user_type 2
-                        END AS access_status
-                    FROM 
-                        modules m
-                    
-                    JOIN 
-                        user_details ud ON ud.user_id = '{user_id}';
-                    """)
-                desc = cursor.description 
-                value =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                
-                return JsonResponse({"data":value,"status":"success"})
-            else:
-                return JsonResponse({"status":"failed","message":"Please Login"}) 
-        else:
-            return JsonResponse({"status":"failed","message":"Please Login"})
+        if not token or not user_id:
+            return JsonResponse({"status": "failed", "message": "Please Login"})
+
+        with connection.cursor() as cursor:
+            # Check token
+            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s", [token])
+            token_result = cursor.fetchall()
+            if not token_result:
+                return JsonResponse({"status": "failed", "message": "Please Login"})
+
+            # Fetch modules with access
+            cursor.execute("""
+                SELECT 
+                    m.id, 
+                    m.module_name,
+                    m.path,
+                    CASE 
+                        WHEN ud.user_type = 1 THEN 1
+                        WHEN ud.user_type = 2 AND EXISTS (
+                            SELECT 1 
+                            FROM module_access ma 
+                            WHERE ma.user_id = ud.user_id 
+                            AND ma.module_id = m.id
+                        ) THEN 1
+                        ELSE 2
+                    END AS access_status
+                FROM modules m
+                CROSS JOIN user_details ud
+                WHERE ud.user_id = %s;
+            """, [user_id])
+
+            columns = [col[0] for col in cursor.description]
+            modules = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+        return JsonResponse({"data": modules, "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
     
 def get_employees(request):
     private_connections = ConnectionHandler(settings.DATABASES)
@@ -1272,225 +1357,235 @@ def get_gallery_list(request):
    
 def add_gallery_list(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')        
-        name = body.get('name','')
-        status = body.get('status',0)
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-                
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            valuee =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        name = body.get('name', '')
+        status = body.get('status', 0)
 
-            if(len(valuee)>0):
-                if(name and  status ):   
-                    cursor.execute(f"""SELECT * FROM song_book.gallery_list where name='{name}' ;""")
-                    desc = cursor.description 
-                    values =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                    if(len(values)==0):
-                        
-                        cursor.execute(f"""INSERT INTO `song_book`.`gallery_list` (`name`,`status`) 
-                                    VALUES ('{name}',{status});""")
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                    else:
-                        return JsonResponse({"message":"Gallery Already Exists","status":"failed"})
-                        
-                        
-                   
-                    
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (name and status is not None):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Check if gallery name already exists
+        cursor.execute("SELECT COUNT(*) AS count FROM song_book.gallery_list WHERE name=%s;", (name,))
+        count_value = cursor.fetchone()[0]
+        if count_value > 0:
+            return JsonResponse({"message": "Gallery Already Exists", "status": "failed"})
+
+        # Insert new gallery
+        cursor.execute(
+            "INSERT INTO song_book.gallery_list (name, status) VALUES (%s, %s);",
+            (name, status)
+        )
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
  
 def set_gallery_images(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        gallery_id = body.get('gallery_id','')
-        image_url = body.get('image_url','')
-        status = body.get('status','')
-        file = body.get('file',[])
-        file_name = body.get('file_name',[])
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(len(file_name)>0  and status and len(file)>0):
-                    
-                        result = [{'file': name, 'file_name': value} for name, value in zip(file, file_name)]
-                        for item in result:
-                            image_url=upload_file(item['file'],item['file_name'],f'gallery/{gallery_id}')
-                            cursor.execute(f"""INSERT INTO `song_book`.`gallery_images` (`file_name`, `image_url`, `status`, `gallery_id`) 
-                                        VALUES ('{item['file_name']}','{image_url}', {status}, {gallery_id});""")
-                        
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                   
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        gallery_id = body.get('gallery_id', '')
+        status = body.get('status', '')
+        files = body.get('file', [])
+        file_names = body.get('file_name', [])
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (gallery_id and status and files and file_names and len(files) == len(file_names)):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Upload files and insert records
+        for file_obj, file_name in zip(files, file_names):
+            image_url = upload_file(file_obj, file_name, f'gallery/{gallery_id}')
+            cursor.execute(
+                "INSERT INTO song_book.gallery_images (file_name, image_url, status, gallery_id) "
+                "VALUES (%s, %s, %s, %s);",
+                (file_name, image_url, status, gallery_id)
+            )
+
+        conn.commit()
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
         return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
  
 def get_employee_document(request):
     try:
+        body = json.loads(request.body)
+        employee_id = body.get('employee_id', '')
+        token = body.get('token', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
         private_connections = ConnectionHandler(settings.DATABASES)
-        db = router.db_for_write(model)
-        new_conn = private_connections[db]
-        cursor = new_conn.cursor()
-        body=json.loads(request.body)
-        employee_id = body.get('employee_id','')
-        token = body.get('token','')
-        
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):    
-                cursor.execute(f"""SELECT * FROM song_book.employee_documents where employee_id='{employee_id}';""")
-                desc = cursor.description 
-                value =  [dict(zip([col[0] for col in desc], row)) 
-                        for row in cursor.fetchall()]
-                return JsonResponse({"data":value,"status":"success"})
-        else:
-            return JsonResponse({"message":"Please Login","status":"success"})
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Fetch employee documents
+        cursor.execute(
+            "SELECT * FROM song_book.employee_documents WHERE employee_id=%s;",
+            (employee_id,)
+        )
+        documents = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+
+        return JsonResponse({"data": documents, "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
      
 def set_employee_document(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        employee_id = body.get('employee_id','')
-        user_id = body.get('user_id','')
-        image_url = body.get('url','')
-        status = body.get('status','')
-        file = body.get('file','')
-        file_name = body.get('file_name','')
-        title = body.get('title','')
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(file_name and status and file):
-                    
-                        image_url=upload_file(file,file_name,f'document/{employee_id}')
-                        cursor.execute(f"""INSERT INTO `song_book`.`employee_documents` (`document_name`, `url`, `status`, `employee_id`, `uploaded_by`) 
-                                        VALUES ('{title}','{image_url}', {status}, '{employee_id}','{user_id}');""")
-                        
-                        return JsonResponse({"message":"Uploaded Successfully","status":"success"})
-                   
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        employee_id = body.get('employee_id', '')
+        user_id = body.get('user_id', '')
+        file_obj = body.get('file', '')
+        file_name = body.get('file_name', '')
+        title = body.get('title', '')
+        status = body.get('status', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace 'model' with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (file_name and file_obj and status):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Upload file
+        image_url = upload_file(file_obj, file_name, f'document/{employee_id}')
+
+        # Insert document record
+        cursor.execute(
+            "INSERT INTO song_book.employee_documents (document_name, url, status, employee_id, uploaded_by) "
+            "VALUES (%s, %s, %s, %s, %s);",
+            (title, image_url, status, employee_id, user_id)
+        )
+        conn.commit()
+
+        return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
      
 def delete_employee_document(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        id = body.get('id','')
-        file = body.get('file','')
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(id and file ):                    
-                    delete_file(file)
-                    cursor.execute(f"""DELETE FROM `song_book`.`employee_documents` where id={id};""")                              
-                    return JsonResponse({"message":"Deleted Successfully","status":"success"})
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        document_id = body.get('id', '')
+        file_path = body.get('file', '')
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Check mandatory fields
+        if not (document_id and file_path):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        # Delete the file
+        delete_file(file_path)
+
+        # Delete record from DB
+        cursor.execute("DELETE FROM song_book.employee_documents WHERE id=%s;", (document_id,))
+        conn.commit()
+
+        return JsonResponse({"message": "Deleted Successfully", "status": "success"})
+
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
           
 def delete_gallery_images(request):
     try:
-        body=json.loads(request.body)
-        token = body.get('token','')
-        id = body.get('id',[])
-        image = body.get('image',[])
-        if(token):
-            private_connections = ConnectionHandler(settings.DATABASES)
-            db = router.db_for_write(model)
-            new_conn = private_connections[db]
-            cursor = new_conn.cursor()
-            cursor.execute(f"""SELECT * FROM song_book.auth_tokens where token={token} ;""")
-            desc = cursor.description 
-            values =  [dict(zip([col[0] for col in desc], row)) 
-                    for row in cursor.fetchall()]
-            if(len(values)>0):
-                if(len(id)>0 and image ):
-                    
-                        result = [{'file': name, 'file_name': value} for name, value in zip(id, image)]
-                        
-                        for item in result:
-                            delete_file(item['file_name'])
-                            cursor.execute(f"""DELETE FROM `song_book`.`gallery_images` where id={item['file']};""")
-                            
-                        
-                        return JsonResponse({"message":"Deleted Successfully","status":"success"})
-                   
-                else:
-                    return JsonResponse({"message":"Mandatory Fields Required","status":"failed"})
-                
-            else:    
-                return JsonResponse({"message":"Please Login","status":"failed"})
-        
-        else:
-            return JsonResponse({"message":"Please Enter Username And Password","status":"failed"})
+        body = json.loads(request.body)
+        token = body.get('token', '')
+        ids = body.get('id', [])
+        images = body.get('image', [])
+
+        if not token:
+            return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
+
+        if not ids or not images or len(ids) != len(images):
+            return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+
+        private_connections = ConnectionHandler(settings.DATABASES)
+        db = router.db_for_write('model')  # replace with actual model
+        conn = private_connections[db]
+        cursor = conn.cursor()
+
+        # Check auth token
+        cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s;", (token,))
+        auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+        if not auth_values:
+            return JsonResponse({"message": "Please Login", "status": "failed"})
+
+        # Delete files and DB records
+        for doc_id, file_path in zip(ids, images):
+            delete_file(file_path)
+            cursor.execute("DELETE FROM song_book.gallery_images WHERE id=%s;", (doc_id,))
+
+        conn.commit()
+        return JsonResponse({"message": "Deleted Successfully", "status": "success"})
+
     except Exception as e:
         return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
      
