@@ -16,7 +16,6 @@ import tempfile
 from django.conf import settings
 import os
 import base64
-from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from django.db import connection, connections, router
 import secrets
@@ -24,6 +23,14 @@ import secrets
 # def create_conn():
     # cursor = new_conn.cursor()
 # Per-request connections are managed via django.db.connection
+
+def _drain_request_body(request):
+    """Consume unread request body so Gunicorn does not send TCP RST on close."""
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and not getattr(request, '_read_started', False):
+        try:
+            _ = request.body
+        except Exception:
+            pass
     
 def validate_user(request):
     try:
@@ -255,6 +262,7 @@ def set_events(request):
     
 
 def get_events(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.events")
@@ -271,6 +279,7 @@ def get_events(request):
 
 
 def get_image_casrol(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.dashboard_casrol")
@@ -1079,6 +1088,7 @@ def get_all_module_access(request):
         return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
     
 def get_employees(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("""SELECT emp.*,branch.branch_name,desig.designation_name FROM song_book.employee emp
@@ -1099,6 +1109,7 @@ left join song_book.designation desig on emp.designation=desig.id""")
 
 
 def get_branch(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.branch")
@@ -1111,6 +1122,7 @@ def get_branch(request):
 
 
 def get_designation(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.designation")
@@ -1123,6 +1135,7 @@ def get_designation(request):
 
 
 def get_year(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.year;")
@@ -1206,6 +1219,9 @@ def _save_song_audio(request, audio_data, serial_no='', audio_name=''):
 
 
 def get_songs(request):
+    if request.method == 'OPTIONS':
+        return HttpResponse(status=204)
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.song")
@@ -1337,6 +1353,7 @@ def delete_song(request):
 
 
 def get_gallery_images(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("""SELECT gl.name as gallery_name,gi.* FROM song_book.gallery_images gi
@@ -1350,6 +1367,7 @@ def get_gallery_images(request):
 
 
 def get_gallery_list(request):
+    _drain_request_body(request)
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT * FROM song_book.gallery_list")
@@ -1606,7 +1624,7 @@ def encrypt_aes(data: str) -> str:
     data_bytes = data.encode('utf-8')
 
     # Create AES cipher object in ECB mode (no IV required)
-    cipher = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend())
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
     encryptor = cipher.encryptor()
 
     # Ensure data is a multiple of block size (16 bytes for AES)
@@ -1627,7 +1645,7 @@ def decrypt_aes(encrypted_data: str) -> str:
     encrypted_data_bytes = bytes.fromhex(encrypted_data)
 
     # Create AES cipher object in ECB mode (no IV required)
-    cipher = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend())
+    cipher = Cipher(algorithms.AES(key), modes.ECB())
     decryptor = cipher.decryptor()
 
     # Decrypt the data
