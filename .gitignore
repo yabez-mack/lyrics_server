@@ -2,3 +2,5 @@ venv
 media
 static
 gunicorn.ctl
+.django_cache
+.env

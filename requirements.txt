@@ -3,3 +3,4 @@ mysqlclient
 django-cors-headers
 boto3
 cryptography
+Pillow

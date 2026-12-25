@@ -3,6 +3,8 @@ from . import views
 
 urlpatterns=[
     path('get_songs',views.get_songs),
+    path('get_songs_list',views.get_songs_list),
+    path('get_song_detail',views.get_song_detail),
     path('add_song',views.add_song),
     path('update_song',views.update_song),
     path('delete_song',views.delete_song),
@@ -25,7 +27,6 @@ urlpatterns=[
     path('get_year',views.get_year),
     path('add_field_report',views.add_field_report),
     path('get_field_report',views.get_field_report),
-    path('upload_file',views.upload_file),
     path('add_gallery_list',views.add_gallery_list),
     path('get_gallery_list',views.get_gallery_list),
     path('set_gallery_images',views.set_gallery_images),

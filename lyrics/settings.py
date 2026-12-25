@@ -12,23 +12,42 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 
 from pathlib import Path
 import os
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load local .env file if present (zero external dependency)
+_env_path = BASE_DIR / '.env'
+if _env_path.is_file():
+    with open(_env_path, encoding='utf-8') as _f:
+        for _line in _f:
+            _line = _line.strip()
+            if not _line or _line.startswith('#') or '=' not in _line:
+                continue
+            _k, _v = _line.split('=', 1)
+            os.environ.setdefault(_k.strip(), _v.strip())
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-zh5m+*sh(khe1h#x4c!3$3&$9l_1@@#7^!4m!fb-n-(7lg0bms'
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', '')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.environ.get('DJANGO_DEBUG', 'True').lower() in ('1', 'true', 'yes')
 
 
 CORS_ORIGIN_ALLOW_ALL = True
 CORS_ALLOW_CREDENTIALS = True
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.environ.get(
+        'DJANGO_ALLOWED_HOSTS',
+        'api.bcmmovement.in,bcmmovement.in,www.bcmmovement.in,localhost,127.0.0.1',
+    ).split(',')
+    if h.strip()
+]
 CORS_ORIGIN_WHITELIST =  ['http://localhost',
                           'http://127.0.0.1',
                           'https://bcmmovement.in',
@@ -49,6 +68,8 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
+    'details.middleware.MediaCacheControlMiddleware',
+    'details.middleware.SmartGZipMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -66,7 +87,7 @@ MEDIA_ROOT = '/var/www/myproject/uploads/media/'
 AWS_DEFAULT_REGION ='eu-north-1'
 
 
-USER_CIP_KEY = '4f807c9b0c1ebcc29fa7e6d531233976'
+USER_CIP_KEY = os.environ.get('USER_CIP_KEY', '')
 AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
 AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
 # AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME')
@@ -106,13 +127,25 @@ WSGI_APPLICATION = 'lyrics.wsgi.application'
 DATABASES = {
     'default': {
     'ENGINE': 'django.db.backends.mysql',
-    'NAME': 'song_book',
-    'USER': 'yabez',
-    'PASSWORD': 'rocktheworld',
-    'HOST': 'localhost',
+    'NAME': os.environ.get('DB_NAME', 'song_book'),
+    'USER': os.environ.get('DB_USER', 'yabez'),
+    'PASSWORD': os.environ.get('DB_PASSWORD', ''),
+    'HOST': os.environ.get('DB_HOST', 'localhost'),
+    'CONN_MAX_AGE': 60,
     'OPTIONS': {
-            'unix_socket': '/var/run/mysqld/mysqld.sock',
+            'unix_socket': os.environ.get('DB_SOCKET', '/var/run/mysqld/mysqld.sock'),
         }
+    }
+}
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': os.path.join(BASE_DIR, '.django_cache'),
+        'TIMEOUT': 300,
+        'OPTIONS': {
+            'MAX_ENTRIES': 1000,
+        },
     }
 }
 
@@ -162,6 +195,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+PUBLIC_API_BASE_URL = os.environ.get('PUBLIC_API_BASE_URL', 'https://api.bcmmovement.in').rstrip('/')
 
 STATIC_URL = '/static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'static')
