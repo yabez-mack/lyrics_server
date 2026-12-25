@@ -4,3 +4,7 @@ static
 gunicorn.ctl
 .django_cache
 .env
+.env.*
+*.bak
+__pycache__/
+*.py[cod]

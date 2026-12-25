@@ -1,5 +1,6 @@
 import json
 import gzip
+import logging
 from pyexpat import model
 import random
 from django.shortcuts import render
@@ -20,15 +21,48 @@ from django.conf import settings
 import os
 import base64
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from django.db import connection, connections, router
+from django.db import connection, connections, router, transaction
 from django.contrib.auth.hashers import check_password, make_password
 import secrets
 from PIL import Image, ImageOps
 
+logger = logging.getLogger(__name__)
+
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif'}
+ALLOWED_UPLOAD_EXTENSIONS = IMAGE_EXTENSIONS | {
+    '.mp3', '.wav', '.m4a', '.ogg',
+    '.pdf', '.doc', '.docx', '.txt', '.csv', '.xls', '.xlsx',
+}
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 THUMBNAIL_DIRNAME = 'thumbnails'
 THUMBNAIL_MAX_SIZE = (480, 480)
 THUMBNAIL_QUALITY = 80
+
+
+def _server_error(context, exc):
+    """Log the full exception server-side and return a safe generic error response."""
+    logger.exception("Unhandled error in %s: %s", context, exc)
+    return JsonResponse({"status": "failed", "message": "Internal server error"}, status=500)
+
+
+def _get_auth_user(cursor, token):
+    """Return (user_id, user_type) for a valid, non-expired token, or None."""
+    if not token:
+        return None
+    cursor.execute(
+        """
+        SELECT ud.user_id, ud.user_type
+        FROM song_book.auth_tokens atk
+        JOIN song_book.user_details ud ON ud.user_id = atk.user_id
+        WHERE atk.token = %s AND atk.expires_at > NOW();
+        """,
+        (token,),
+    )
+    return cursor.fetchone()
+
+
+def _is_admin_user(auth_user):
+    return bool(auth_user and auth_user[1] == 1)
 
 
 def _with_base_url(url):
@@ -101,7 +135,7 @@ def _create_thumbnail(file_path):
             img.save(thumb_path, format='WEBP', quality=THUMBNAIL_QUALITY, method=4)
         return thumb_path
     except Exception as e:
-        print(f"Error creating thumbnail for {file_path}: {e}")
+        logger.warning("Error creating thumbnail for %s: %s", file_path, e)
         return ''
 
 
@@ -219,54 +253,53 @@ def validate_user(request):
             })
 
         # ✅ Use Django default DB
-        cursor = connections['default'].cursor()
+        with connection.cursor() as cursor:
+            # ✅ Fetch user by username, verify PBKDF2 hash (or legacy AES-ECB and auto-upgrade)
+            cursor.execute("""
+                SELECT user_id, username, full_name, user_type, password
+                FROM song_book.user_details
+                WHERE username = %s
+            """, [user_name])
 
-        # ✅ Fetch user by username, verify PBKDF2 hash (or legacy AES-ECB and auto-upgrade)
-        cursor.execute("""
-            SELECT user_id, username, full_name, user_type, password
-            FROM song_book.user_details
-            WHERE username = %s
-        """, [user_name])
+            row = cursor.fetchone()
+            valid_pw = False
+            needs_upgrade = False
+            if row:
+                stored_pw = row[4] or ''
+                if stored_pw.startswith(('pbkdf2_', 'argon2$', 'bcrypt', 'scrypt$')):
+                    valid_pw = check_password(password, stored_pw)
+                else:
+                    valid_pw = (encrypt_aes(password) == stored_pw)
+                    needs_upgrade = valid_pw
 
-        row = cursor.fetchone()
-        valid_pw = False
-        needs_upgrade = False
-        if row:
-            stored_pw = row[4] or ''
-            if stored_pw.startswith(('pbkdf2_', 'argon2$', 'bcrypt', 'scrypt$')):
-                valid_pw = check_password(password, stored_pw)
-            else:
-                valid_pw = (encrypt_aes(password) == stored_pw)
-                needs_upgrade = valid_pw
+            if not row or not valid_pw:
+                return JsonResponse({
+                    "message": "Invalid credentials",
+                    "status": "failed"
+                })
 
-        if not row or not valid_pw:
-            return JsonResponse({
-                "message": "Invalid credentials",
-                "status": "failed"
-            })
+            if needs_upgrade:
+                cursor.execute(
+                    "UPDATE song_book.user_details SET password = %s WHERE user_id = %s",
+                    [make_password(password), row[0]],
+                )
 
-        if needs_upgrade:
-            cursor.execute(
-                "UPDATE song_book.user_details SET password = %s WHERE user_id = %s",
-                [make_password(password), row[0]],
-            )
+            user = {
+                "user_id": row[0],
+                "username": row[1],
+                "full_name": row[2],
+                "user_type": row[3]
+            }
 
-        user = {
-            "user_id": row[0],
-            "username": row[1],
-            "full_name": row[2],
-            "user_type": row[3]
-        }
+            # 🔐 Secure token
+            token = secrets.token_hex(32)
 
-        # 🔐 Secure token
-        token = secrets.token_hex(32)
-
-        # ✅ Insert token safely
-        cursor.execute("""
-            INSERT INTO song_book.auth_tokens 
-            (token, user_id, created_at, expires_at)
-            VALUES (%s, %s, NOW(), NOW() + INTERVAL 24 HOUR)
-        """, [token, user["user_id"]])
+            # ✅ Insert token safely
+            cursor.execute("""
+                INSERT INTO song_book.auth_tokens 
+                (token, user_id, created_at, expires_at)
+                VALUES (%s, %s, NOW(), NOW() + INTERVAL 24 HOUR)
+            """, [token, user["user_id"]])
 
         return JsonResponse({
             "token": token,
@@ -274,11 +307,10 @@ def validate_user(request):
             "status": "success"
         })
 
+    except ValueError:
+        return JsonResponse({"status": "failed", "message": "BAD REQUEST"}, status=400)
     except Exception as e:
-        return JsonResponse({
-            "status": "failed",
-            "message": str(e)
-        })
+        return _server_error('validate_user', e)
             
 def validate_token(request):
     try:
@@ -291,37 +323,36 @@ def validate_token(request):
                 "status": "failed"
             })
 
-        cursor = connections['default'].cursor()
+        with connection.cursor() as cursor:
+            # ✅ SAFE QUERY + expiry check
+            cursor.execute("""
+                SELECT 
+                    b.username, 
+                    b.full_name, 
+                    a.user_id,
+                    a.created_at,
+                    a.expires_at,
+                    GROUP_CONCAT(
+                        CASE 
+                            WHEN b.user_type = 2 THEN ma.module_id 
+                            ELSE m.id 
+                        END
+                        ORDER BY COALESCE(ma.module_id, m.id)
+                    ) AS module_access
+                FROM song_book.auth_tokens a
+                JOIN song_book.user_details b 
+                    ON a.user_id = b.user_id
+                LEFT JOIN song_book.module_access ma 
+                    ON a.user_id = ma.user_id 
+                    AND b.user_type = 2
+                LEFT JOIN song_book.modules m 
+                    ON b.user_type != 2
+                WHERE a.token = %s
+                  AND a.expires_at > NOW()
+                GROUP BY b.username, b.full_name, a.user_id, a.created_at, a.expires_at
+            """, [token])
 
-        # ✅ SAFE QUERY + expiry check
-        cursor.execute("""
-            SELECT 
-                b.username, 
-                b.full_name, 
-                a.user_id,
-                a.created_at,
-                a.expires_at,
-                GROUP_CONCAT(
-                    CASE 
-                        WHEN b.user_type = 2 THEN ma.module_id 
-                        ELSE m.id 
-                    END
-                    ORDER BY ma.module_id
-                ) AS module_access
-            FROM song_book.auth_tokens a
-            JOIN song_book.user_details b 
-                ON a.user_id = b.user_id
-            LEFT JOIN song_book.module_access ma 
-                ON a.user_id = ma.user_id 
-                AND b.user_type = 2
-            LEFT JOIN song_book.modules m 
-                ON b.user_type != 2
-            WHERE a.token = %s
-              AND a.expires_at > NOW()
-            GROUP BY b.username, b.full_name, a.user_id, a.created_at, a.expires_at
-        """, [token])
-
-        row = cursor.fetchone()
+            row = cursor.fetchone()
 
         if not row:
             return JsonResponse({
@@ -336,7 +367,7 @@ def validate_token(request):
             "created_at": str(row[3]),
             "expires_at": str(row[4]),
             "module_access": row[5],
-            "token":token
+            "token": token
         }
 
         return JsonResponse({
@@ -344,11 +375,10 @@ def validate_token(request):
             "status": "success"
         })
 
+    except ValueError:
+        return JsonResponse({"status": "failed", "message": "BAD REQUEST"}, status=400)
     except Exception as e:
-        return JsonResponse({
-            "status": "failed",
-            "message": str(e)
-        })
+        return _server_error('validate_token', e)
    
 def set_image_casrol(request):
     try:
@@ -401,8 +431,10 @@ def set_image_casrol(request):
             "thumbnail_url": _get_thumbnail_url(image_url),
         })
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('set_image_casrol', e)
             
 def set_events(request):
     try:
@@ -456,8 +488,10 @@ def set_events(request):
             "thumbnail_url": _get_thumbnail_url(image_url),
         })
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('set_events', e)
     
 
 def get_events(request):
@@ -478,7 +512,7 @@ def get_events(request):
 
         return _json_response_cached(request, 'events:all', build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_events', e)
 
 
 def get_image_casrol(request):
@@ -499,7 +533,7 @@ def get_image_casrol(request):
 
         return _json_response_cached(request, 'casrol:all', build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_image_casrol', e)
             
 def create_user(request):
     try:
@@ -518,40 +552,38 @@ def create_user(request):
         
         if token:
             with connection.cursor() as cursor:
-                # Query to validate token
-                cursor.execute("""SELECT * FROM song_book.auth_tokens WHERE token = %s AND expires_at > NOW();""", [token])
-                desc = cursor.description
-                values = [dict(zip([col[0] for col in desc], row)) for row in cursor.fetchall()]
+                auth_user = _get_auth_user(cursor, token)
+                if not auth_user:
+                    return JsonResponse({"message": "Invalid Token", "status": "failed"}, status=401)
+                if not _is_admin_user(auth_user):
+                    return JsonResponse({"message": "Admin access required", "status": "failed"}, status=403)
 
-                if values:
-                    # All required fields are present
-                    if username and password and status and user_type and full_name:
-                        hashed_password = make_password(password)
+                # All required fields are present
+                if username and password and status and user_type and full_name:
+                    hashed_password = make_password(password)
 
-                        # Get the latest user_id for incrementing (assuming user_id follows a pattern)
-                        cursor.execute("""SELECT * FROM song_book.user_details ORDER BY id DESC LIMIT 1;""")
-                        desc = cursor.description
-                        value = [dict(zip([col[0] for col in desc], row)) for row in cursor.fetchall()]
+                    # Get the latest user_id for incrementing (assuming user_id follows a pattern)
+                    cursor.execute("""SELECT * FROM song_book.user_details ORDER BY id DESC LIMIT 1;""")
+                    desc = cursor.description
+                    value = [dict(zip([col[0] for col in desc], row)) for row in cursor.fetchall()]
 
-                        # Assuming you have an increment_alphanumeric function to generate a new user_id
-                        user_id = increment_alphanumeric(value[0]['user_id']) if value else 'user001'
+                    # Assuming you have an increment_alphanumeric function to generate a new user_id
+                    user_id = increment_alphanumeric(value[0]['user_id']) if value else 'user001'
 
-                        # Prepare SQL to insert new user details
-                        cursor.execute("""
-                            INSERT INTO song_book.user_details 
-                            (user_id, username, password, full_name, created_date, created_by, status, user_type, image) 
-                            VALUES (%s, %s, %s, %s, CURRENT_DATE, %s, %s, %s, %s);
-                        """, (user_id, username, hashed_password, full_name, created_by, status, user_type, image))
+                    # Prepare SQL to insert new user details
+                    cursor.execute("""
+                        INSERT INTO song_book.user_details 
+                        (user_id, username, password, full_name, created_date, created_by, status, user_type, image) 
+                        VALUES (%s, %s, %s, %s, CURRENT_DATE, %s, %s, %s, %s);
+                    """, (user_id, username, hashed_password, full_name, created_by, status, user_type, image))
 
-                        return JsonResponse({"message": "User Created Successfully", "status": "success"})
-                    else:
-                        return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+                    return JsonResponse({"message": "User Created Successfully", "status": "success"})
                 else:
-                    return JsonResponse({"message": "Invalid Token", "status": "failed"})
+                    return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
         else:
             return JsonResponse({"message": "Token is required", "status": "failed"})
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})     
+        return _server_error('create_user', e)     
             
 def add_employee(request):
     try:
@@ -566,120 +598,123 @@ def add_employee(request):
         if not token:
             return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
 
-        with connection.cursor() as cursor:
-            # ✅ Validate token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            if not cursor.fetchall():
-                return JsonResponse({"message": "Please Login", "status": "failed"})
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # ✅ Validate token
+                cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
+                if not cursor.fetchall():
+                    return JsonResponse({"message": "Please Login", "status": "failed"})
 
-            # ✅ Mandatory fields
-            if not (reg_id and name and designation):
-                return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+                # ✅ Mandatory fields
+                if not (reg_id and name and designation):
+                    return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
 
-            # ✅ File uploads
-            def upload_if_exists(file, file_name):
-                return upload_file(file, file_name, 'staff/employee') if file else ''
+                # ✅ File uploads
+                def upload_if_exists(file, file_name):
+                    return upload_file(file, file_name, 'staff/employee') if file else ''
 
-            image_url = upload_if_exists(body.get('image'), body.get('image_name'))
-            spouse_image_url = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'))
-            signature_url = upload_if_exists(body.get('signature'), body.get('signature_name'))
-            family_image_url = upload_if_exists(body.get('family_image'), body.get('family_image_name'))
+                image_url = upload_if_exists(body.get('image'), body.get('image_name'))
+                spouse_image_url = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'))
+                signature_url = upload_if_exists(body.get('signature'), body.get('signature_name'))
+                family_image_url = upload_if_exists(body.get('family_image'), body.get('family_image_name'))
 
-            # ✅ Insert employee
-            insert_query = """
-            INSERT INTO song_book.employee (
-                reg_id, name, adhar, designation, email, education_qualification,
-                field_name, date_of_birth, address, people_group, language_speak,
-                language_write, date_of_joining, contact_no, martial_status, spouse_name,
-                date_of_marriage, spouse_occupation, father_name, mother_name,
-                spouse_adhar, mut_member, mut_id, bank_name, account_name,
-                account_number, ifsc, micr, spouse_image, signature, image,
-                status, family_image, comment, branch, gender, blood_group,
-                thumbnail_url, spouse_image_thumbnail, signature_thumbnail, family_image_thumbnail
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s
-            );
-            """
+                # ✅ Insert employee
+                insert_query = """
+                INSERT INTO song_book.employee (
+                    reg_id, name, adhar, designation, email, education_qualification,
+                    field_name, date_of_birth, address, people_group, language_speak,
+                    language_write, date_of_joining, contact_no, martial_status, spouse_name,
+                    date_of_marriage, spouse_occupation, father_name, mother_name,
+                    spouse_adhar, mut_member, mut_id, bank_name, account_name,
+                    account_number, ifsc, micr, spouse_image, signature, image,
+                    status, family_image, comment, branch, gender, blood_group,
+                    thumbnail_url, spouse_image_thumbnail, signature_thumbnail, family_image_thumbnail
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s
+                );
+                """
 
-            cursor.execute(insert_query, (
-                reg_id,
-                name,
-                body.get('adhar'),
-                designation,
-                body.get('email'),
-                body.get('education_qualification'),
-                body.get('field_name'),
-                body.get('date_of_birth'),
-                body.get('address'),
-                body.get('people_group'),
-                body.get('language_speak'),
-                body.get('language_write'),
-                body.get('date_of_joining'),
-                body.get('contact_no'),
-                body.get('martial_status'),
-                body.get('spouse_name'),
-                body.get('date_of_marriage'),
-                body.get('spouse_occupation'),
-                body.get('father_name'),
-                body.get('mother_name'),
-                body.get('spouse_adhar'),
-                body.get('mut_member', 0),
-                body.get('mut_id'),
-                body.get('bank_name'),
-                body.get('account_name'),
-                body.get('account_number'),
-                body.get('ifsc'),
-                body.get('micr'),
-                spouse_image_url,
-                signature_url,
-                image_url,
-                status,
-                family_image_url,
-                body.get('comment'),
-                body.get('branch'),
-                body.get('gender'),
-                body.get('blood_group'),
-                _get_db_thumbnail_url(image_url),
-                _get_db_thumbnail_url(spouse_image_url),
-                _get_db_thumbnail_url(signature_url),
-                _get_db_thumbnail_url(family_image_url),
-            ))
-
-            # ✅ Get inserted ID
-            cursor.execute("SELECT LAST_INSERT_ID();")
-            emp_id = cursor.fetchone()[0]
-
-            # ✅ Handle children
-            children = body.get('children', [])
-            cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
-
-            for child in children:
-                cursor.execute("""
-                    INSERT INTO song_book.employee_children
-                    (child_name, dob, gender, education, marital_status, emp_id, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    child.get('child_name'),
-                    child.get('dob') or None,
-                    child.get('gender') or None,
-                    child.get('education') or None,
-                    child.get('marital_status') or None,
-                    emp_id,
-                    status
+                cursor.execute(insert_query, (
+                    reg_id,
+                    name,
+                    body.get('adhar'),
+                    designation,
+                    body.get('email'),
+                    body.get('education_qualification'),
+                    body.get('field_name'),
+                    body.get('date_of_birth'),
+                    body.get('address'),
+                    body.get('people_group'),
+                    body.get('language_speak'),
+                    body.get('language_write'),
+                    body.get('date_of_joining'),
+                    body.get('contact_no'),
+                    body.get('martial_status'),
+                    body.get('spouse_name'),
+                    body.get('date_of_marriage'),
+                    body.get('spouse_occupation'),
+                    body.get('father_name'),
+                    body.get('mother_name'),
+                    body.get('spouse_adhar'),
+                    body.get('mut_member', 0),
+                    body.get('mut_id'),
+                    body.get('bank_name'),
+                    body.get('account_name'),
+                    body.get('account_number'),
+                    body.get('ifsc'),
+                    body.get('micr'),
+                    spouse_image_url,
+                    signature_url,
+                    image_url,
+                    status,
+                    family_image_url,
+                    body.get('comment'),
+                    body.get('branch'),
+                    body.get('gender'),
+                    body.get('blood_group'),
+                    _get_db_thumbnail_url(image_url),
+                    _get_db_thumbnail_url(spouse_image_url),
+                    _get_db_thumbnail_url(signature_url),
+                    _get_db_thumbnail_url(family_image_url),
                 ))
+
+                # ✅ Get inserted ID
+                cursor.execute("SELECT LAST_INSERT_ID();")
+                emp_id = cursor.fetchone()[0]
+
+                # ✅ Handle children
+                children = body.get('children', [])
+                cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
+
+                for child in children:
+                    cursor.execute("""
+                        INSERT INTO song_book.employee_children
+                        (child_name, dob, gender, education, marital_status, emp_id, status)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """, (
+                        child.get('child_name'),
+                        child.get('dob') or None,
+                        child.get('gender') or None,
+                        child.get('education') or None,
+                        child.get('marital_status') or None,
+                        emp_id,
+                        status
+                    ))
 
         cache.delete_many(['employees:all', 'employees:all:gz'])
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('add_employee', e)
             
 def update_employee(request):
     try:
@@ -695,113 +730,116 @@ def update_employee(request):
         if not token:
             return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
 
-        with connection.cursor() as cursor:
-            # ✅ Validate token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            if not cursor.fetchall():
-                return JsonResponse({"message": "Please Login", "status": "failed"})
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # ✅ Validate token
+                cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
+                if not cursor.fetchall():
+                    return JsonResponse({"message": "Please Login", "status": "failed"})
 
-            # ✅ Mandatory fields
-            if not (emp_id and reg_id and name and designation):
-                return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+                # ✅ Mandatory fields
+                if not (emp_id and reg_id and name and designation):
+                    return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
 
-            # ✅ Upload only if new file provided
-            def upload_if_exists(file, file_name, existing):
-                return upload_file(file, file_name, 'staff/employee') if file_name else existing
+                # ✅ Upload only if new file provided
+                def upload_if_exists(file, file_name, existing):
+                    return upload_file(file, file_name, 'staff/employee') if file_name else existing
 
-            image = upload_if_exists(body.get('image'), body.get('image_name'), body.get('image'))
-            spouse_image = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'), body.get('spouse_image'))
-            signature = upload_if_exists(body.get('signature'), body.get('signature_name'), body.get('signature'))
-            family_image = upload_if_exists(body.get('family_image'), body.get('family_image_name'), body.get('family_image'))
+                image = upload_if_exists(body.get('image'), body.get('image_name'), body.get('image'))
+                spouse_image = upload_if_exists(body.get('spouse_image'), body.get('spouse_image_name'), body.get('spouse_image'))
+                signature = upload_if_exists(body.get('signature'), body.get('signature_name'), body.get('signature'))
+                family_image = upload_if_exists(body.get('family_image'), body.get('family_image_name'), body.get('family_image'))
 
-            # ✅ Update employee
-            update_query = """
-            UPDATE song_book.employee SET
-                name=%s, adhar=%s, designation=%s, email=%s,
-                education_qualification=%s, field_name=%s, date_of_birth=%s,
-                address=%s, people_group=%s, language_speak=%s, language_write=%s,
-                date_of_joining=%s, contact_no=%s, martial_status=%s,
-                spouse_name=%s, date_of_marriage=%s, spouse_occupation=%s,
-                father_name=%s, mother_name=%s, spouse_adhar=%s,
-                mut_member=%s, mut_id=%s, bank_name=%s, account_name=%s,
-                account_number=%s, ifsc=%s, micr=%s,
-                spouse_image=%s, signature=%s, image=%s,
-                status=%s, family_image=%s, comment=%s,
-                branch=%s, gender=%s, reg_id=%s, blood_group=%s,
-                thumbnail_url=%s, spouse_image_thumbnail=%s,
-                signature_thumbnail=%s, family_image_thumbnail=%s
-            WHERE id=%s;
-            """
+                # ✅ Update employee
+                update_query = """
+                UPDATE song_book.employee SET
+                    name=%s, adhar=%s, designation=%s, email=%s,
+                    education_qualification=%s, field_name=%s, date_of_birth=%s,
+                    address=%s, people_group=%s, language_speak=%s, language_write=%s,
+                    date_of_joining=%s, contact_no=%s, martial_status=%s,
+                    spouse_name=%s, date_of_marriage=%s, spouse_occupation=%s,
+                    father_name=%s, mother_name=%s, spouse_adhar=%s,
+                    mut_member=%s, mut_id=%s, bank_name=%s, account_name=%s,
+                    account_number=%s, ifsc=%s, micr=%s,
+                    spouse_image=%s, signature=%s, image=%s,
+                    status=%s, family_image=%s, comment=%s,
+                    branch=%s, gender=%s, reg_id=%s, blood_group=%s,
+                    thumbnail_url=%s, spouse_image_thumbnail=%s,
+                    signature_thumbnail=%s, family_image_thumbnail=%s
+                WHERE id=%s;
+                """
 
-            cursor.execute(update_query, (
-                name,
-                body.get('adhar'),
-                designation,
-                body.get('email'),
-                body.get('education_qualification'),
-                body.get('field_name'),
-                body.get('date_of_birth'),
-                body.get('address'),
-                body.get('people_group'),
-                body.get('language_speak'),
-                body.get('language_write'),
-                body.get('date_of_joining'),
-                body.get('contact_no'),
-                body.get('martial_status'),
-                body.get('spouse_name'),
-                body.get('date_of_marriage'),
-                body.get('spouse_occupation'),
-                body.get('father_name'),
-                body.get('mother_name'),
-                body.get('spouse_adhar'),
-                body.get('mut_member', 0),
-                body.get('mut_id'),
-                body.get('bank_name'),
-                body.get('account_name'),
-                body.get('account_number'),
-                body.get('ifsc'),
-                body.get('micr'),
-                spouse_image,
-                signature,
-                image,
-                status,
-                family_image,
-                body.get('comment'),
-                body.get('branch'),
-                body.get('gender'),
-                reg_id,
-                body.get('blood_group'),
-                _get_db_thumbnail_url(image),
-                _get_db_thumbnail_url(spouse_image),
-                _get_db_thumbnail_url(signature),
-                _get_db_thumbnail_url(family_image),
-                emp_id
-            ))
-
-            # ✅ Update children
-            cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
-            children = body.get('children', [])
-
-            for child in children:
-                cursor.execute("""
-                    INSERT INTO song_book.employee_children
-                    (child_name, dob, gender, education, marital_status, emp_id, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    child.get('child_name'),
-                    child.get('dob') or None,
-                    child.get('gender') or None,
-                    child.get('education') or None,
-                    child.get('marital_status') or None,
-                    emp_id,
-                    status
+                cursor.execute(update_query, (
+                    name,
+                    body.get('adhar'),
+                    designation,
+                    body.get('email'),
+                    body.get('education_qualification'),
+                    body.get('field_name'),
+                    body.get('date_of_birth'),
+                    body.get('address'),
+                    body.get('people_group'),
+                    body.get('language_speak'),
+                    body.get('language_write'),
+                    body.get('date_of_joining'),
+                    body.get('contact_no'),
+                    body.get('martial_status'),
+                    body.get('spouse_name'),
+                    body.get('date_of_marriage'),
+                    body.get('spouse_occupation'),
+                    body.get('father_name'),
+                    body.get('mother_name'),
+                    body.get('spouse_adhar'),
+                    body.get('mut_member', 0),
+                    body.get('mut_id'),
+                    body.get('bank_name'),
+                    body.get('account_name'),
+                    body.get('account_number'),
+                    body.get('ifsc'),
+                    body.get('micr'),
+                    spouse_image,
+                    signature,
+                    image,
+                    status,
+                    family_image,
+                    body.get('comment'),
+                    body.get('branch'),
+                    body.get('gender'),
+                    reg_id,
+                    body.get('blood_group'),
+                    _get_db_thumbnail_url(image),
+                    _get_db_thumbnail_url(spouse_image),
+                    _get_db_thumbnail_url(signature),
+                    _get_db_thumbnail_url(family_image),
+                    emp_id
                 ))
+
+                # ✅ Update children
+                cursor.execute("DELETE FROM song_book.employee_children WHERE emp_id=%s;", (emp_id,))
+                children = body.get('children', [])
+
+                for child in children:
+                    cursor.execute("""
+                        INSERT INTO song_book.employee_children
+                        (child_name, dob, gender, education, marital_status, emp_id, status)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """, (
+                        child.get('child_name'),
+                        child.get('dob') or None,
+                        child.get('gender') or None,
+                        child.get('education') or None,
+                        child.get('marital_status') or None,
+                        emp_id,
+                        status
+                    ))
 
         cache.delete_many(['employees:all', 'employees:all:gz'])
         return JsonResponse({"message": "Updated Successfully", "status": "success"})
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('update_employee', e) 
             
 def add_branch(request):
     try:
@@ -842,7 +880,7 @@ def add_branch(request):
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('add_branch', e)
     
 def add_mission_field(request):
     try:
@@ -883,7 +921,7 @@ def add_mission_field(request):
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return _server_error('add_mission_field', e)
     
 def add_field_report(request):
     try:
@@ -947,7 +985,7 @@ def add_field_report(request):
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('add_field_report', e)
     
 def add_designation(request):
     try:
@@ -987,7 +1025,7 @@ def add_designation(request):
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('add_designation', e)
 
 def get_latest_employee_id(request):
     try:
@@ -997,19 +1035,18 @@ def get_latest_employee_id(request):
         if not token:
             return JsonResponse({"status": "failed", "message": "Please Login"})
 
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
+            # ✅ Validate token (SAFE)
+            cursor.execute(
+                "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
+                (token,)
+            )
+            if not cursor.fetchone():
+                return JsonResponse({"message": "Invalid User", "status": "failed"})
 
-        # ✅ Validate token (SAFE)
-        cursor.execute(
-            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
-            (token,)
-        )
-        if not cursor.fetchone():
-            return JsonResponse({"message": "Invalid User", "status": "failed"})
-
-        # ✅ Get latest reg_id
-        cursor.execute("SELECT MAX(reg_id) FROM song_book.employee;")
-        result = cursor.fetchone()[0]
+            # ✅ Get latest reg_id
+            cursor.execute("SELECT MAX(reg_id) FROM song_book.employee;")
+            result = cursor.fetchone()[0]
 
         if result:
             match = re.search(r'(\d+)$', result)
@@ -1027,7 +1064,7 @@ def get_latest_employee_id(request):
             return JsonResponse({"data": "001", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('get_latest_employee_id', e) 
     
 def get_latest_song_no(request):
     try:
@@ -1037,19 +1074,18 @@ def get_latest_song_no(request):
         if not token:
             return JsonResponse({"status": "failed", "message": "Please Login"})
 
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
+            # ✅ Validate token (SAFE)
+            cursor.execute(
+                "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
+                (token,)
+            )
+            if not cursor.fetchone():
+                return JsonResponse({"message": "Invalid User", "status": "failed"})
 
-        # ✅ Validate token (SAFE)
-        cursor.execute(
-            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
-            (token,)
-        )
-        if not cursor.fetchone():
-            return JsonResponse({"message": "Invalid User", "status": "failed"})
-
-        # ✅ Get latest serial number
-        cursor.execute("SELECT MAX(serial_no) FROM song_book.song;")
-        result = cursor.fetchone()[0]
+            # ✅ Get latest serial number
+            cursor.execute("SELECT MAX(serial_no) FROM song_book.song;")
+            result = cursor.fetchone()[0]
 
         if result is not None:
             new_serial = int(result) + 1
@@ -1058,7 +1094,7 @@ def get_latest_song_no(request):
             return JsonResponse({"data": 1, "status": "success"})  # start from 1
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return _server_error('get_latest_song_no', e)  
     
 def get_field_report(request):
     try:
@@ -1072,71 +1108,70 @@ def get_field_report(request):
         if not token:
             return JsonResponse({"status": "failed", "message": "Please Login"})
 
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
+            # ✅ Validate token
+            cursor.execute(
+                "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
+                (token,)
+            )
+            if not cursor.fetchone():
+                return JsonResponse({"message": "Invalid User", "status": "failed"})
 
-        # ✅ Validate token
-        cursor.execute(
-            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
-            (token,)
-        )
-        if not cursor.fetchone():
-            return JsonResponse({"message": "Invalid User", "status": "failed"})
+            # ✅ Build dynamic conditions safely
+            conditions = ["fr.status = 1"]
+            params = []
 
-        # ✅ Build dynamic conditions safely
-        conditions = ["fr.status = 1"]
-        params = []
+            if employee_id:
+                conditions.append("fr.employee_id = %s")
+                params.append(employee_id)
 
-        if employee_id:
-            conditions.append("fr.employee_id = %s")
-            params.append(employee_id)
+            if month:
+                conditions.append("fr.month = %s")
+                params.append(month)
 
-        if month:
-            conditions.append("fr.month = %s")
-            params.append(month)
+            if year:
+                conditions.append("fr.year = %s")
+                params.append(year)
 
-        if year:
-            conditions.append("fr.year = %s")
-            params.append(year)
+            where_clause = " AND ".join(conditions)
 
-        where_clause = " AND ".join(conditions)
+            # ✅ Final query
+            query = f"""
+                SELECT 
+                    fr.*,
+                    des.designation_name,
+                    br.branch_name,
+                    mis.field_name,
+                    emp.name,
+                    emp.gender,
+                    emp.email,
+                    emp.date_of_birth,
+                    emp.address,
+                    emp.contact_no,
+                    emp.date_of_joining,
+                    emp.martial_status,
+                    emp.spouse_name,
+                    emp.father_name,
+                    emp.reg_id,
+                    yr.year AS year_name
+                FROM song_book.field_report fr
+                JOIN song_book.employee emp ON emp.id = fr.employee_id
+                JOIN song_book.designation des ON emp.designation = des.id
+                JOIN song_book.year yr ON fr.year = yr.id
+                LEFT JOIN song_book.branch br ON emp.branch = br.id
+                LEFT JOIN song_book.mission_field mis ON emp.field_name = mis.id
+                WHERE {where_clause}
+            """
 
-        # ✅ Final query
-        query = f"""
-            SELECT 
-                fr.*,
-                des.designation_name,
-                br.branch_name,
-                mis.field_name,
-                emp.name,
-                emp.gender,
-                emp.email,
-                emp.date_of_birth,
-                emp.address,
-                emp.contact_no,
-                emp.date_of_joining,
-                emp.martial_status,
-                emp.spouse_name,
-                emp.father_name,
-                emp.reg_id,
-                yr.year AS year_name
-            FROM song_book.field_report fr
-            JOIN song_book.employee emp ON emp.id = fr.employee_id
-            JOIN song_book.designation des ON emp.designation = des.id
-            JOIN song_book.year yr ON fr.year = yr.id
-            LEFT JOIN song_book.branch br ON emp.branch = br.branch_name
-            LEFT JOIN song_book.mission_field mis ON emp.field_name = mis.id
-            WHERE {where_clause}
-        """
+            cursor.execute(query, params)
 
-        cursor.execute(query, params)
-
-        columns = [col[0] for col in cursor.description]
-        data = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            columns = [col[0] for col in cursor.description]
+            data = [dict(zip(columns, row)) for row in cursor.fetchall()]
 
         return JsonResponse({"data": data, "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_field_report', e)
     
 def save_module_access(request):
     try:
@@ -1151,43 +1186,38 @@ def save_module_access(request):
         if not (token and user_id):
             return JsonResponse({"status": "failed", "message": "Mandatory Fields Required"})
 
-        cursor = connection.cursor()
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                auth_user = _get_auth_user(cursor, token)
+                if not auth_user:
+                    return JsonResponse({"message": "Invalid User", "status": "failed"}, status=401)
+                if not _is_admin_user(auth_user):
+                    return JsonResponse({"message": "Admin access required", "status": "failed"}, status=403)
 
-        # ✅ Validate token (SAFE)
-        cursor.execute(
-            "SELECT 1 FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();",
-            (token,)
-        )
-        if not cursor.fetchone():
-            return JsonResponse({"message": "Invalid User", "status": "failed"})
+                # Delete existing access
+                cursor.execute(
+                    "DELETE FROM song_book.module_access WHERE user_id=%s;",
+                    (user_id,)
+                )
 
-        # ✅ Start transaction (important)
-        # Delete existing access
-        cursor.execute(
-            "DELETE FROM song_book.module_access WHERE user_id=%s;",
-            (user_id,)
-        )
+                # ✅ Insert new module access
+                if module_ids and isinstance(module_ids, list):
+                    insert_query = """
+                        INSERT INTO song_book.module_access (user_id, module_id, status)
+                        VALUES (%s, %s, %s);
+                    """
 
-        # ✅ Insert new module access
-        if module_ids and isinstance(module_ids, list):
-            insert_query = """
-                INSERT INTO song_book.module_access (user_id, module_id, status)
-                VALUES (%s, %s, %s);
-            """
+                    data_to_insert = [
+                        (user_id, module_id, status)
+                        for module_id in module_ids
+                    ]
 
-            data_to_insert = [
-                (user_id, module_id, status)
-                for module_id in module_ids
-            ]
-
-            cursor.executemany(insert_query, data_to_insert)
-
-        connection.commit()
+                    cursor.executemany(insert_query, data_to_insert)
 
         return JsonResponse({"message": "Module Access Saved", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('save_module_access', e)
     
 def get_users(request):
     try:
@@ -1198,12 +1228,11 @@ def get_users(request):
             return JsonResponse({"status": "failed", "message": "Mandatory Fields Required"})
 
         with connection.cursor() as cursor:
-            # Validate token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
-
-            if not auth_values:
-                return JsonResponse({"message": "Invalid User", "status": "failed"})
+            auth_user = _get_auth_user(cursor, token)
+            if not auth_user:
+                return JsonResponse({"message": "Invalid User", "status": "failed"}, status=401)
+            if not _is_admin_user(auth_user):
+                return JsonResponse({"message": "Admin access required", "status": "failed"}, status=403)
 
             # Fetch users (excluding admin id=1)
             cursor.execute(
@@ -1215,7 +1244,7 @@ def get_users(request):
         return JsonResponse({"data": users, "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_users', e)
     
 def get_module_access(request):
     try:
@@ -1225,46 +1254,38 @@ def get_module_access(request):
         if not token:
             return JsonResponse({"status": "failed", "message": "Please Login"})
 
-        cursor = connection.cursor()
+        with connection.cursor() as cursor:
+            # ✅ Validate token + get user_id & user_type
+            user = _get_auth_user(cursor, token)
 
-        # ✅ Validate token + get user_id & user_type
-        cursor.execute("""
-            SELECT ud.user_id, ud.user_type
-            FROM song_book.auth_tokens atk
-            JOIN song_book.user_details ud ON ud.user_id = atk.user_id
-            WHERE atk.token = %s AND atk.expires_at > NOW();
-        """, (token,))
-        
-        user = cursor.fetchone()
+            if not user:
+                return JsonResponse({"status": "failed", "message": "Invalid User"}, status=401)
 
-        if not user:
-            return JsonResponse({"status": "failed", "message": "Invalid User"})
+            user_id, user_type = user
 
-        user_id, user_type = user
+            # ✅ If admin (user_type = 1) → get all modules
+            if user_type == 1:
+                cursor.execute("""
+                    SELECT id, module_name, path
+                    FROM song_book.modules;
+                """)
+            else:
+                # ✅ Normal user → only assigned modules
+                cursor.execute("""
+                    SELECT m.id, m.module_name, m.path
+                    FROM song_book.modules m
+                    JOIN song_book.module_access ma ON ma.module_id = m.id
+                    WHERE ma.user_id = %s;
+                """, (user_id,))
 
-        # ✅ If admin (user_type = 1) → get all modules
-        if user_type == 1:
-            cursor.execute("""
-                SELECT id, module_name, path
-                FROM song_book.modules;
-            """)
-        else:
-            # ✅ Normal user → only assigned modules
-            cursor.execute("""
-                SELECT m.id, m.module_name, m.path
-                FROM song_book.modules m
-                JOIN song_book.module_access ma ON ma.module_id = m.id
-                WHERE ma.user_id = %s;
-            """, (user_id,))
-
-        # ✅ Format result
-        columns = [col[0] for col in cursor.description]
-        data = [dict(zip(columns, row)) for row in cursor.fetchall()]
+            # ✅ Format result
+            columns = [col[0] for col in cursor.description]
+            data = [dict(zip(columns, row)) for row in cursor.fetchall()]
 
         return JsonResponse({"data": data, "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('get_module_access', e) 
     
 def get_all_module_access(request):
     try:
@@ -1276,11 +1297,11 @@ def get_all_module_access(request):
             return JsonResponse({"status": "failed", "message": "Please Login"})
 
         with connection.cursor() as cursor:
-            # Check token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW()", [token])
-            token_result = cursor.fetchall()
-            if not token_result:
-                return JsonResponse({"status": "failed", "message": "Please Login"})
+            auth_user = _get_auth_user(cursor, token)
+            if not auth_user:
+                return JsonResponse({"status": "failed", "message": "Please Login"}, status=401)
+            if not _is_admin_user(auth_user) and str(auth_user[0]) != str(user_id):
+                return JsonResponse({"status": "failed", "message": "Admin access required"}, status=403)
 
             # Fetch modules with access
             cursor.execute("""
@@ -1292,14 +1313,14 @@ def get_all_module_access(request):
                         WHEN ud.user_type = 1 THEN 1
                         WHEN ud.user_type = 2 AND EXISTS (
                             SELECT 1 
-                            FROM module_access ma 
+                            FROM song_book.module_access ma 
                             WHERE ma.user_id = ud.user_id 
                             AND ma.module_id = m.id
                         ) THEN 1
                         ELSE 2
                     END AS access_status
-                FROM modules m
-                CROSS JOIN user_details ud
+                FROM song_book.modules m
+                CROSS JOIN song_book.user_details ud
                 WHERE ud.user_id = %s;
             """, [user_id])
 
@@ -1309,7 +1330,7 @@ def get_all_module_access(request):
         return JsonResponse({"data": modules, "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_all_module_access', e)
     
 def get_employees(request):
     try:
@@ -1348,7 +1369,7 @@ left join song_book.designation desig on emp.designation=desig.id""")
 
         return _json_response_cached(request, 'employees:all', build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_employees', e)
 
 
 def get_branch(request):
@@ -1364,7 +1385,7 @@ def get_branch(request):
 
         return _json_response_cached(request, 'branch:all', build, timeout=CACHE_TTL_STATIC)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_branch', e)
 
 
 def get_designation(request):
@@ -1380,7 +1401,7 @@ def get_designation(request):
 
         return _json_response_cached(request, 'designation:all', build, timeout=CACHE_TTL_STATIC)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_designation', e)
 
 
 def get_year(request):
@@ -1396,7 +1417,7 @@ def get_year(request):
 
         return _json_response_cached(request, 'year:all', build, timeout=CACHE_TTL_STATIC)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_year', e)
 
 
 def get_fields(request):
@@ -1421,7 +1442,7 @@ def get_fields(request):
     except ValueError:
         return JsonResponse({"status": "failed", "message": "BAD REQUEST"})
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_fields', e)
 
 
         
@@ -1533,7 +1554,7 @@ def get_songs(request):
 
         return _json_response_cached(request, cache_key, build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_songs', e)
 
 def get_songs_list(request):
     """Lightweight song list without full lyrics text for faster initial loads."""
@@ -1564,7 +1585,7 @@ def get_songs_list(request):
 
         return _json_response_cached(request, cache_key, build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_songs_list', e)
 
 
 def get_song_detail(request):
@@ -1600,7 +1621,7 @@ def get_song_detail(request):
     except ValueError:
         return JsonResponse({"status": "failed", "message": "BAD REQUEST"})
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_song_detail', e)
 
 
 def add_song(request):
@@ -1649,11 +1670,10 @@ def add_song(request):
             "thumbnail_url": thumbnail_url or _with_base_url(image),
         })
 
-    except ValueError:
-        # Invalid payload
-        return JsonResponse({"status": "failed", "message": "BAD REQUEST"})
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve) or "BAD REQUEST"}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('add_song', e)
 
 
 def update_song(request):
@@ -1717,11 +1737,10 @@ def update_song(request):
             "thumbnail_url": thumbnail_url or _with_base_url(image),
         })
 
-    except ValueError:
-        # Invalid payload
-        return JsonResponse({"status": "failed", "message": "BAD REQUEST"})
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve) or "BAD REQUEST"}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('update_song', e)
     
 def delete_song(request):
     try:
@@ -1735,8 +1754,21 @@ def delete_song(request):
         if song_id in (None, ''):
             return JsonResponse({"status": "failed", "message": "ID NOT FOUND"})
 
-        with connection.cursor() as cursor:
-            cursor.execute("DELETE FROM song_book.song WHERE id = %s", [song_id])
+        old_files = []
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT image, audio_url FROM song_book.song WHERE id = %s",
+                    [song_id],
+                )
+                row = cursor.fetchone()
+                if row:
+                    old_files = [row[0], row[1]]
+                cursor.execute("DELETE FROM song_book.song WHERE id = %s", [song_id])
+
+        for old_path in old_files:
+            if old_path:
+                delete_file(old_path)
 
         _bump_cache_version('songs')
         return JsonResponse({"status": "success"})
@@ -1745,7 +1777,7 @@ def delete_song(request):
         # Invalid payload
         return JsonResponse({"status": "failed", "message": "BAD REQUEST"})
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('delete_song', e)
 
 
 def get_gallery_images(request):
@@ -1764,7 +1796,7 @@ def get_gallery_images(request):
 
         return _json_response_cached(request, 'gallery_images:all', build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_gallery_images', e)
 
 
 def get_gallery_list(request):
@@ -1780,7 +1812,7 @@ def get_gallery_list(request):
 
         return _json_response_cached(request, 'gallery_list:all', build)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('get_gallery_list', e)
    
 def add_gallery_list(request):
     try:
@@ -1819,7 +1851,7 @@ def add_gallery_list(request):
         return JsonResponse({"message": "Uploaded Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})
+        return _server_error('add_gallery_list', e)
  
 def set_gallery_images(request):
     try:
@@ -1833,32 +1865,33 @@ def set_gallery_images(request):
         if not token:
             return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
 
-        with connection.cursor() as cursor:
-            # Check auth token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
-            if not auth_values:
-                return JsonResponse({"message": "Please Login", "status": "failed"})
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # Check auth token
+                cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
+                auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+                if not auth_values:
+                    return JsonResponse({"message": "Please Login", "status": "failed"})
 
-            # Check mandatory fields
-            if not (gallery_id and status and files and file_names and len(files) == len(file_names)):
-                return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+                # Check mandatory fields
+                if not (gallery_id and status and files and file_names and len(files) == len(file_names)):
+                    return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
 
-            # Upload files and insert records
-            uploaded_items = []
-            for file_obj, file_name in zip(files, file_names):
-                image_url = upload_file(file_obj, file_name, f'gallery/{gallery_id}')
-                thumbnail_url = _get_db_thumbnail_url(image_url)
-                cursor.execute(
-                    "INSERT INTO song_book.gallery_images (file_name, image_url, thumbnail_url, status, gallery_id) "
-                    "VALUES (%s, %s, %s, %s, %s);",
-                    (file_name, image_url, thumbnail_url, status, gallery_id)
-                )
-                uploaded_items.append({
-                    "file_name": file_name,
-                    "image_url": image_url,
-                    "thumbnail_url": thumbnail_url or _get_thumbnail_url(image_url),
-                })
+                # Upload files and insert records
+                uploaded_items = []
+                for file_obj, file_name in zip(files, file_names):
+                    image_url = upload_file(file_obj, file_name, f'gallery/{gallery_id}')
+                    thumbnail_url = _get_db_thumbnail_url(image_url)
+                    cursor.execute(
+                        "INSERT INTO song_book.gallery_images (file_name, image_url, thumbnail_url, status, gallery_id) "
+                        "VALUES (%s, %s, %s, %s, %s);",
+                        (file_name, image_url, thumbnail_url, status, gallery_id)
+                    )
+                    uploaded_items.append({
+                        "file_name": file_name,
+                        "image_url": image_url,
+                        "thumbnail_url": thumbnail_url or _get_thumbnail_url(image_url),
+                    })
         cache.delete_many(['gallery_images:all', 'gallery_images:all:gz'])
         return JsonResponse({
             "message": "Uploaded Successfully",
@@ -1866,8 +1899,10 @@ def set_gallery_images(request):
             "data": uploaded_items,
         })
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return _server_error('set_gallery_images', e)  
  
 def get_employee_document(request):
     try:
@@ -1897,7 +1932,7 @@ def get_employee_document(request):
         return JsonResponse({"data": documents, "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('get_employee_document', e)
      
 def set_employee_document(request):
     try:
@@ -1942,8 +1977,10 @@ def set_employee_document(request):
             "thumbnail_url": _get_thumbnail_url(image_url),
         })
 
+    except ValueError as ve:
+        return JsonResponse({"status": "failed", "message": str(ve)}, status=400)
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('set_employee_document', e)
      
 def delete_employee_document(request):
     try:
@@ -1955,27 +1992,28 @@ def delete_employee_document(request):
         if not token:
             return JsonResponse({"message": "Please Enter Username And Password", "status": "failed"})
 
-        with connection.cursor() as cursor:
-            # Check auth token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
-            if not auth_values:
-                return JsonResponse({"message": "Please Login", "status": "failed"})
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # Check auth token
+                cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
+                auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+                if not auth_values:
+                    return JsonResponse({"message": "Please Login", "status": "failed"})
 
-            # Check mandatory fields
-            if not (document_id and file_path):
-                return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
+                # Check mandatory fields
+                if not (document_id and file_path):
+                    return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
 
-            # Delete the file
-            delete_file(file_path)
+                # Delete record from DB
+                cursor.execute("DELETE FROM song_book.employee_documents WHERE id=%s;", (document_id,))
 
-            # Delete record from DB
-            cursor.execute("DELETE FROM song_book.employee_documents WHERE id=%s;", (document_id,))
+        # Delete the file after DB commit succeeds
+        delete_file(file_path)
 
         return JsonResponse({"message": "Deleted Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"}) 
+        return _server_error('delete_employee_document', e) 
           
 def delete_gallery_images(request):
     try:
@@ -1990,59 +2028,76 @@ def delete_gallery_images(request):
         if not ids or not images or len(ids) != len(images):
             return JsonResponse({"message": "Mandatory Fields Required", "status": "failed"})
 
-        with connection.cursor() as cursor:
-            # Check auth token
-            cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
-            auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
-            if not auth_values:
-                return JsonResponse({"message": "Please Login", "status": "failed"})
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                # Check auth token
+                cursor.execute("SELECT * FROM song_book.auth_tokens WHERE token=%s AND expires_at > NOW();", (token,))
+                auth_values = [dict(zip([col[0] for col in cursor.description], row)) for row in cursor.fetchall()]
+                if not auth_values:
+                    return JsonResponse({"message": "Please Login", "status": "failed"})
 
-            # Delete files and DB records
-            for doc_id, file_path in zip(ids, images):
-                delete_file(file_path)
-                cursor.execute("DELETE FROM song_book.gallery_images WHERE id=%s;", (doc_id,))
+                # Delete DB records atomically
+                for doc_id in ids:
+                    cursor.execute("DELETE FROM song_book.gallery_images WHERE id=%s;", (doc_id,))
+
+        # Delete files after DB commit succeeds
+        for file_path in images:
+            delete_file(file_path)
+
         cache.delete_many(['gallery_images:all', 'gallery_images:all:gz'])
         return JsonResponse({"message": "Deleted Successfully", "status": "success"})
 
     except Exception as e:
-        return JsonResponse({"status": "failed", "message": f"Error: {str(e)}"})  
+        return _server_error('delete_gallery_images', e)  
      
      
 def upload_file(image_base64, image_name, path):
-    if image_base64:
-        try:
-            # Clean up file name: remove slashes or backslashes
-            image_name = os.path.basename(image_name)
-
-            uploaded_image = base64.b64decode(image_base64)
-
-            media_root = settings.MEDIA_ROOT
-            print("MEDIA_ROOT:", media_root)
-
-            save_path = os.path.join(media_root, path)
-            os.makedirs(save_path, exist_ok=True)
-
-            file_path = os.path.join(save_path, image_name)
-            print("Saving file to:", file_path)
-
-            with open(file_path, 'wb') as f:
-                f.write(uploaded_image)
-
-            if os.path.exists(file_path):
-                print("File saved successfully.")
-                _create_thumbnail(file_path)
-            else:
-                print("File not found after writing.")
-
-            file_url = f'/media/{path}/{image_name}'
-            return file_url
-
-        except Exception as e:
-            print(f"Error saving image: {e}")
-            raise
-    else:
-        print("No image provided")
+    if not image_base64:
         return ''
+    try:
+        # Clean up file name and validate extension
+        raw_name = os.path.basename(str(image_name or '').strip())
+        stem, ext = os.path.splitext(raw_name)
+        ext = ext.lower()
+        if not ext or ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            raise ValueError(f"Unsupported file type: {ext or 'none'}")
+
+        safe_stem = re.sub(r'[^a-zA-Z0-9._-]', '_', stem).strip('._-') or 'file'
+        safe_name = f"{safe_stem}{ext}"
+
+        payload = str(image_base64).strip()
+        if payload.startswith('data:') and ',' in payload:
+            payload = payload.split(',', 1)[1]
+
+        uploaded_bytes = base64.b64decode(payload)
+        if len(uploaded_bytes) > MAX_UPLOAD_BYTES:
+            raise ValueError("File exceeds maximum allowed size (10 MB)")
+
+        media_root = os.path.realpath(settings.MEDIA_ROOT)
+        save_path = os.path.realpath(os.path.join(media_root, str(path).lstrip('/\\')))
+        if not save_path.startswith(media_root + os.sep):
+            raise ValueError("Invalid upload path")
+        os.makedirs(save_path, exist_ok=True)
+
+        file_path = os.path.join(save_path, safe_name)
+        if os.path.exists(file_path):
+            safe_name = f"{safe_stem}_{secrets.token_hex(4)}{ext}"
+            file_path = os.path.join(save_path, safe_name)
+
+        with open(file_path, 'wb') as f:
+            f.write(uploaded_bytes)
+
+        if os.path.exists(file_path):
+            _create_thumbnail(file_path)
+        else:
+            logger.error("Uploaded file missing after write: %s", file_path)
+
+        rel_dir = os.path.relpath(save_path, media_root).replace(os.sep, '/')
+        return f'/media/{rel_dir}/{safe_name}'
+
+    except Exception as e:
+        logger.warning("Error saving uploaded file %s: %s", image_name, e)
+        raise
 def encrypt_aes(data: str) -> str:
     # Convert the key to bytes (ensure the key is 16 bytes long for AES-128)
     key = settings.USER_CIP_KEY.encode('utf-8')
@@ -2084,19 +2139,18 @@ def decrypt_aes(encrypted_data: str) -> str:
 
 
 def delete_file(image):
-    """Safely delete a local /media/ file and its sibling WebP thumbnail."""
+    """Safely delete a local /media/ file (or full local URL) and its sibling WebP thumbnail."""
     if not image:
-        print('No image provided')
         return False
-    url_str = str(image).strip()
-    if not url_str.startswith('/media/'):
+    url_str = _strip_base_media_url(image)
+    if not url_str:
         return False
     try:
         media_root = os.path.realpath(settings.MEDIA_ROOT)
         rel_path = url_str[len('/media/'):].lstrip('/\\')
         file_path = os.path.realpath(os.path.join(media_root, rel_path))
         if not file_path.startswith(media_root + os.sep):
-            print(f"Blocked unsafe delete path: {image}")
+            logger.warning("Blocked unsafe delete path: %s", image)
             return False
 
         deleted = False
@@ -2114,5 +2168,5 @@ def delete_file(image):
 
         return deleted
     except Exception as e:
-        print(f"Error deleting file {image}: {e}")
+        logger.warning("Error deleting file %s: %s", image, e)
         return False
